@@ -116,7 +116,15 @@ TWILIO_ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID", "")
 TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN", "")
 TWILIO_FROM_NUMBER = os.getenv("TWILIO_FROM_NUMBER", "")
 RESEND_API_KEY = os.getenv("RESEND_API_KEY", "")
-RESEND_FROM = os.getenv("RESEND_FROM", "Pheonix Retail Shop <onboarding@resend.dev>")
+RESEND_FROM = os.getenv("RESEND_FROM", "")
+# Domain mail (23 Dec 2026): orders/OTP/support alag from, env se override.
+EMAIL_FROM_ORDERS = os.getenv("EMAIL_FROM_ORDERS", "Pheonix Retail Shop <orders@pheonixshop.store>")
+EMAIL_FROM_OTP = os.getenv("EMAIL_FROM_OTP", "Pheonix Retail Shop <otp@pheonixshop.store>")
+EMAIL_FROM_SUPPORT = os.getenv("EMAIL_FROM_SUPPORT", "Pheonix Retail Shop <support@pheonixshop.store>")
+EMAIL_REPLY_TO = os.getenv("EMAIL_REPLY_TO", "support@pheonixshop.store")
+# Manual auto payment (NayaPay/Easypaisa) — number/name env se override.
+MANUAL_PAY_NUMBER = os.getenv("MANUAL_PAY_NUMBER", "+92 371 6248783")
+MANUAL_PAY_NAME = os.getenv("MANUAL_PAY_NAME", "Junaid Nazeer")
 # Gmail SMTP fallback — Resend free tier sirf owner email ko bhej sakta
 # hai (403 domain restriction), is liye SMTP_USER ek Gmail address aur
 # SMTP_PASS uska app password hai (16 chars; spaces hon to hata diye
@@ -419,6 +427,19 @@ def init_db():
         buyer_name TEXT DEFAULT '',
         buyer_email TEXT DEFAULT '',
         used_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS payment_matches(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        method TEXT NOT NULL,
+        tid TEXT NOT NULL,
+        amount_pkr INTEGER NOT NULL,
+        sender_name TEXT DEFAULT '',
+        sender_number TEXT DEFAULT '',
+        order_id INTEGER,
+        order_code TEXT DEFAULT '',
+        status TEXT DEFAULT 'matched',
+        created_at TEXT NOT NULL,
+        UNIQUE(method, tid)
     );
     CREATE TABLE IF NOT EXISTS stock_events(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -909,7 +930,7 @@ def start_health_server():
                 self.end_headers()
                 self.wfile.write(msg.encode("utf-8", "ignore"))
                 return
-            if self.path.startswith("/api/web-checkout") or self.path.startswith("/api/ahm7-retry") or self.path.startswith("/api/review") or self.path.startswith("/api/auth/signup") or self.path.startswith("/api/auth/login") or self.path.startswith("/api/auth/logout") or self.path.startswith("/api/auth/delete") or self.path.startswith("/api/auth/verify-email/send") or self.path.startswith("/api/auth/verify-email/confirm") or self.path.startswith("/api/admin/otp/send") or self.path.startswith("/api/admin/otp/verify") or self.path.startswith("/api/track/visit") or self.path.startswith("/api/admin/issues/") or self.path.startswith("/api/coupon/validate") or self.path.startswith("/api/admin/coupons") or self.path.startswith("/api/admin/products"):
+            if self.path.startswith("/api/web-checkout") or self.path.startswith("/api/ahm7-retry") or self.path.startswith("/api/review") or self.path.startswith("/api/auth/signup") or self.path.startswith("/api/auth/login") or self.path.startswith("/api/auth/logout") or self.path.startswith("/api/auth/delete") or self.path.startswith("/api/auth/verify-email/send") or self.path.startswith("/api/auth/verify-email/confirm") or self.path.startswith("/api/admin/otp/send") or self.path.startswith("/api/admin/otp/verify") or self.path.startswith("/api/track/visit") or self.path.startswith("/api/admin/issues/") or self.path.startswith("/api/coupon/validate") or self.path.startswith("/api/admin/coupons") or self.path.startswith("/api/admin/products") or self.path.startswith("/api/payment-mail/match") or self.path.startswith("/api/admin/order/"):
                 # Site checkout / review (Cloudflare Worker se) — JSON in, JSON out.
                 try:
                     length = int(self.headers.get("Content-Length") or 0)
@@ -923,7 +944,15 @@ def start_health_server():
                 except Exception:
                     data = {}
                 try:
-                    if self.path.startswith("/api/web-checkout"):
+                    if self.path.startswith("/api/payment-mail/match"):
+                        status, out = handle_payment_mail_match(data, self.headers)
+                    elif self.path.startswith("/api/admin/order/"):
+                        _pp = urlparse(self.path).path.strip("/").split("/")
+                        if len(_pp) == 5 and _pp[4] in ("approve", "reject"):
+                            status, out = handle_admin_order_action(self.headers, _pp[3], _pp[4])
+                        else:
+                            status, out = 404, {"ok": False, "error": "not found"}
+                    elif self.path.startswith("/api/web-checkout"):
                         status, out = handle_web_checkout(data, self.headers)
                     elif self.path.startswith("/api/review/delete"):
                         status, out = handle_delete_review(data, self.headers)
@@ -3465,6 +3494,22 @@ def handle_order_status(code, token, headers=None, client_ip=""):
         out["message"] = ("Payment mil gayi hai — order manual process ho raha hai. "
                           "Apna order code save rakhein aur thodi der me dobara check karein.")
         return 200, out
+    # Manual NayaPay/Easypaisa pending: payment mail match hote hi auto
+    # delivery — customer ko wahi status dikhao, Pay-now button nahi.
+    try:
+        _pm = (o["payment_method"] or "").lower()
+    except Exception:
+        _pm = ""
+    if status == "pending" and _pm.startswith("manual"):
+        out["status"] = "manual_pending"
+        out["payment_method"] = o["payment_method"]
+        out["pay_number"] = MANUAL_PAY_NUMBER
+        out["pay_name"] = MANUAL_PAY_NAME
+        out["message"] = ("Payment karne ke baad auto delivery ho jayegi — "
+                          f"Rs {o['amount_pkr']} exact amount {MANUAL_PAY_NUMBER} "
+                          f"({MANUAL_PAY_NAME}) par NayaPay/Easypaisa se bhejein. "
+                          "Payment confirm hote hi account isi page par aa jayega.")
+        return 200, out
     out["status"] = "processing"
     out["message"] = "Payment confirm ho rahi hai — order process ho raha hai."
     if status == "pending":
@@ -3696,7 +3741,7 @@ def handle_auth_signup(data, headers=None, client_ip=""):
                     email, "Pheonix Retail Shop — email verification code",
                     ("Assalam-o-Alaikum,\n\nAapka Pheonix Retail Shop email verification code: "
                      f"{_code}\nYe code 10 minute ke liye valid hai. Kisi ko na dein.\n\n"
-                     "— Pheonix Retail Shop")))
+                     "— Pheonix Retail Shop"), kind="otp"))
         except Exception as e:
             log.warning("Auth signup: verification email failed for %s: %s", email, e)
             verification_sent = False
@@ -3914,7 +3959,16 @@ def _send_otp_sms(to_phone, code):
         return False
 
 
-def _send_email_via_resend(to_email, subject, text):
+def _email_from_for(kind):
+    """kind: orders|otp|support. RESEND_FROM set ho to wahi override hai
+    (purani setting nahi tootti), warna domain from."""
+    if RESEND_FROM:
+        return RESEND_FROM
+    return {"otp": EMAIL_FROM_OTP, "support": EMAIL_FROM_SUPPORT}.get(
+        kind or "orders", EMAIL_FROM_ORDERS)
+
+
+def _send_email_via_resend(to_email, subject, text, kind="orders"):
     """Resend se plain email bhejo. Koi code kabhi log nahi hota.
     Returns True/False (HTTP status bhi log me, body kabhi nahi)."""
     try:
@@ -3922,7 +3976,8 @@ def _send_email_via_resend(to_email, subject, text):
             "https://api.resend.com/emails",
             headers={"Authorization": f"Bearer {RESEND_API_KEY}",
                      "Content-Type": "application/json"},
-            json={"from": RESEND_FROM, "to": [to_email],
+            json={"from": _email_from_for(kind), "to": [to_email],
+                  "reply_to": EMAIL_REPLY_TO,
                   "subject": subject, "text": text},
             timeout=15)
         if r.status_code in (200, 201):
@@ -3934,14 +3989,17 @@ def _send_email_via_resend(to_email, subject, text):
         return False
 
 
-def _send_email_via_smtp(to_email, subject, text):
+def _send_email_via_smtp(to_email, subject, text, kind="orders"):
     """Gmail SMTP se plain email bhejo (smtp.gmail.com:587, STARTTLS).
     App password kabhi log nahi hota. Returns True/False."""
     if not _smtp_configured():
         return False
     try:
         msg = EmailMessage()
+        # Gmail SMTP From spoof nahi kar sakta — asal Gmail hi From rahega,
+        # Reply-To support@ domain mail par jayega.
         msg["From"] = f"Pheonix Retail Shop <{SMTP_USER}>"
+        msg["Reply-To"] = EMAIL_REPLY_TO
         msg["To"] = to_email
         msg["Subject"] = subject
         msg.set_content(text)
@@ -3957,13 +4015,13 @@ def _send_email_via_smtp(to_email, subject, text):
         return False
 
 
-def _send_email(to_email, subject, text):
+def _send_email(to_email, subject, text, kind="orders"):
     """Email bhejo — pehle Resend, fail ho to Gmail SMTP fallback.
-    Returns True jab koi ek sender kaam kar jaye, False jab dono fail
-    hon ya koi configured na ho. Code kabhi log nahi hota."""
-    if _resend_configured() and _send_email_via_resend(to_email, subject, text):
+    kind orders|otp|support se From chunta hai. Returns True jab koi ek
+    sender kaam kar jaye. Code kabhi log nahi hota."""
+    if _resend_configured() and _send_email_via_resend(to_email, subject, text, kind):
         return True
-    if _smtp_configured() and _send_email_via_smtp(to_email, subject, text):
+    if _smtp_configured() and _send_email_via_smtp(to_email, subject, text, kind):
         return True
     return False
 
@@ -3975,7 +4033,7 @@ def _send_otp_email(to_email, code):
         to_email, "Pheonix Retail Shop — admin login code",
         ("Assalam-o-Alaikum,\n\nAapka Pheonix Retail Shop admin code: "
          f"{code}\nYe code 10 minute ke liye valid hai. Kisi ko na dein.\n\n"
-         "— Pheonix Retail Shop"))
+         "— Pheonix Retail Shop"), kind="otp")
 
 
 def _send_otp_telegram(code):
@@ -4202,7 +4260,7 @@ def handle_auth_verify_email_send(headers=None):
         u["email"], _EMAIL_OTP_SUBJECT,
         ("Assalam-o-Alaikum,\n\nAapka Pheonix Retail Shop email verification code: "
          f"{code}\nYe code 10 minute ke liye valid hai. Kisi ko na dein.\n\n"
-         "— Pheonix Retail Shop"))
+         "— Pheonix Retail Shop"), kind="otp")
     if not sent:
         _log_issue(u["email"], u["name"], "email_otp_failed",
                    "Email verification code could not be sent")
@@ -4295,7 +4353,7 @@ def _admin_delivery_label(status):
     return {"delivered": "Delivered",
             "zurva_processing": "Paid — delivering",
             "ahm7_pending": "Paid — waiting for supplier",
-            "pending": "Unpaid",
+            "pending": "Unpaid / manual payment waiting",
             "out_of_stock": "Paid — stock issue",
             "rejected": "Rejected"}.get(status or "", status or "")
 
@@ -5549,14 +5607,26 @@ def handle_web_checkout(data, headers=None):
         coupon_code = raw_coupon.upper()
         discount = disc
         total -= disc
+    # Payment method: default ZurvaPay (purana flow). Manual NayaPay/
+    # Easypaisa (RECOMMENDED AUTO, site par pehla option) par order
+    # pending banta hai; payment mail match hone par auto deliver hota
+    # hai (handle_payment_mail_match). Amount exact server-side hai.
+    pay_method = str(data.get("payment_method") or "zurvapay").strip().lower()
+    if pay_method in ("manual", "nayapay", "easypaisa", "manual_nayapay_easypaisa"):
+        pay_method = "manual_nayapay_easypaisa"
+    elif pay_method != "zurvapay":
+        return 400, {"ok": False, "error": "payment_method ghalat hai"}
     code = gen_order_code()
     token = _gen_delivery_token()
+    _pm_label = ("NayaPay/Easypaisa (web)" if pay_method.startswith("manual")
+                 else "Zurvapay (web)")
     oid = create_order(0, contact, [{"pid": ln["pid"], "qty": ln["qty"]} for ln in lines],
-                       "zurvapay", f"Rs {total} via Zurvapay (web)", "zurvapay",
-                       total, code, coupon_code, discount, channel="web")
+                       pay_method, f"Rs {total} via {_pm_label}",
+                       pay_method, total, code, coupon_code, discount, channel="web")
     success_base = str(data.get("success_base") or "").strip().rstrip("/")
-    if success_base not in ("https://retailshop.pages.dev", "https://retail-shop.online"):
-        success_base = "https://retailshop.pages.dev"
+    if success_base not in ("https://retailshop.pages.dev", "https://retail-shop.online",
+                            "https://pheonixshop.store", "https://www.pheonixshop.store"):
+        success_base = "https://pheonixshop.store"
     c = db()
     c.execute("UPDATE orders SET delivery_token=?, web_contact=?, web_user_id=?, success_base=? WHERE id=?",
               (token, contact, web_user_id, success_base, oid))
@@ -5569,6 +5639,15 @@ def handle_web_checkout(data, headers=None):
     except Exception as e:
         log.warning("Buyer order email thread start failed (order %s): %s", oid, e)
     order_url = f"{success_base}/order.html?code={code}&token={token}"
+    if pay_method.startswith("manual"):
+        log.info("Web checkout %s: manual NayaPay/Easypaisa pending Rs %s", code, total)
+        return 200, {"ok": True, "manual": True, "payment_method": pay_method,
+                     "order_code": code, "delivery_token": token,
+                     "order_url": order_url, "amount_pkr": total,
+                     "pay_number": MANUAL_PAY_NUMBER, "pay_name": MANUAL_PAY_NAME,
+                     "message": ("Payment karne ke baad auto delivery ho jayegi — "
+                                 f"Rs {total} exact amount {MANUAL_PAY_NUMBER} "
+                                 f"({MANUAL_PAY_NAME}) par bhejein.")}
     details = f"RetailShop order {code} — " + ", ".join(labels)
     # Zurvapay sirf approved domain (bot server) ki success/cancel URLs
     # accept karta hai — site ka order-page URL yahan NAHI dena, warna
@@ -5594,6 +5673,164 @@ def handle_web_checkout(data, headers=None):
     log.info("Web checkout %s: total Rs %s, checkout_url ok", code, total)
     return 200, {"ok": True, "checkout_url": url, "order_code": code,
                  "delivery_token": token, "order_url": order_url}
+
+# ---------- Payment-mail auto-match (NayaPay/Easypaisa) ----------
+# Mail watcher (Gmail) payment confirmation parh kar yahan POST karta hai.
+# Sirf exact amount + method + time window me AIK clear pending manual
+# order ho to approve + auto deliver; ambiguous ho to deliver NAHI, sirf
+# flag. Duplicate TID kabhi dobara use nahi hota.
+_PAY_MATCH_WINDOW_H = int(os.getenv("PAY_MATCH_WINDOW_HOURS", "72") or 72)
+
+
+def _parse_pay_time(raw):
+    raw = str(raw or "").strip()
+    if not raw:
+        return datetime.now()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S",
+                "%Y-%m-%dT%H:%M", "%d-%m-%Y %H:%M", "%d/%m/%Y %H:%M"):
+        try:
+            return datetime.strptime(raw[:19], fmt)
+        except Exception:
+            continue
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "")).replace(tzinfo=None)
+    except Exception:
+        return None
+
+
+def handle_payment_mail_match(data, headers=None):
+    """POST /api/payment-mail/match — X-Web-Secret (admin secret) lazmi.
+    Body: {amount, tid/reference, method, sender_name, sender_number,
+    payment_time}. Returns (status, dict)."""
+    if not _web_auth(headers or {}):
+        _u, _err = _admin_session_user(headers or {})
+        if _err:
+            return 401, {"ok": False, "error": "unauthorized"}
+    data = data or {}
+    try:
+        amount = int(round(float(str(data.get("amount") or "").replace(",", "").strip())))
+    except Exception:
+        amount = 0
+    tid = str(data.get("tid") or data.get("reference") or "").strip()[:80]
+    method = str(data.get("method") or "").strip().lower()
+    if method in ("nayapay", "easypaisa", "manual", "manual_nayapay_easypaisa"):
+        method_key = "manual_nayapay_easypaisa"
+    else:
+        return 400, {"ok": False, "error": "method ghalat hai (nayapay/easypaisa)"}
+    if amount <= 0 or not tid:
+        return 400, {"ok": False, "error": "amount aur tid/reference chahiye"}
+    pay_time = _parse_pay_time(data.get("payment_time") or data.get("time"))
+    if pay_time is None:
+        return 400, {"ok": False, "error": "payment_time ghalat hai"}
+    sender_name = str(data.get("sender_name") or "").strip()[:120]
+    sender_number = re.sub(r"\D", "", str(data.get("sender_number") or ""))[-15:]
+    c = db()
+    dup = c.execute("SELECT * FROM payment_matches WHERE method=? AND tid=?",
+                    (method_key, tid)).fetchone()
+    if dup:
+        c.close()
+        return 409, {"ok": False, "error": "duplicate_tid",
+                     "message": "Ye TID pehle use ho chuka hai — dobara delivery nahi hogi.",
+                     "order_code": dup["order_code"] or ""}
+    rows = c.execute(
+        "SELECT * FROM orders WHERE channel='web' AND status='pending' "
+        "AND payment_method=? AND amount_pkr=? ORDER BY id",
+        (method_key, amount)).fetchall()
+    c.close()
+    cands = []
+    for o in rows:
+        try:
+            created = datetime.strptime((o["created_at"] or "")[:16], "%Y-%m-%d %H:%M")
+        except Exception:
+            continue
+        # Order payment se pehle bana ho (15 min clock skew) aur window ke andar.
+        if created - timedelta(minutes=15) <= pay_time <= created + timedelta(hours=_PAY_MATCH_WINDOW_H):
+            cands.append(o)
+    # Sender number se narrow karo agar kisi order ke contact se match kare.
+    if len(cands) > 1 and sender_number:
+        narrowed = [o for o in cands
+                    if sender_number[-10:] and sender_number[-10:] in
+                    re.sub(r"\D", "", str(o["web_contact"] or o["username"] or ""))]
+        if len(narrowed) == 1:
+            cands = narrowed
+    if not cands:
+        _log_issue("", sender_name, "payment_unmatched",
+                   f"{method} Rs {amount} TID {tid}: koi pending manual order match nahi hua")
+        return 200, {"ok": False, "matched": False, "reason": "no_match",
+                     "message": "Koi pending order match nahi hua — flag kar diya hai."}
+    if len(cands) > 1:
+        codes = ", ".join(o["code"] or str(o["id"]) for o in cands)
+        _log_issue("", sender_name, "payment_ambiguous",
+                   f"{method} Rs {amount} TID {tid}: {len(cands)} orders match ({codes}) — delivery nahi hui")
+        return 200, {"ok": False, "matched": False, "reason": "ambiguous",
+                     "candidates": [o["code"] for o in cands],
+                     "message": "Ek se zyada order match hue — delivery nahi hui, admin check kare."}
+    o = cands[0]
+    c = db()
+    try:
+        c.execute("INSERT INTO payment_matches(method,tid,amount_pkr,sender_name,"
+                  "sender_number,order_id,order_code,status,created_at) "
+                  "VALUES(?,?,?,?,?,?,?,'matched',?)",
+                  (method_key, tid, amount, sender_name, sender_number,
+                   o["id"], o["code"] or "", _now_str()))
+        # pending -> zurva_processing (paid) sirf agar abhi bhi pending ho.
+        cur = c.execute("UPDATE orders SET status='zurva_processing', proof=? "
+                        "WHERE id=? AND status='pending'",
+                        (f"{method} TID {tid}", o["id"]))
+        if cur.rowcount == 1:
+            _record_promo_use_conn(c, o["coupon_code"], o["code"] or "",
+                                   o["username"] or "", o["web_contact"] or "")
+        c.commit()
+    except Exception:
+        c.rollback(); c.close()
+        return 409, {"ok": False, "error": "duplicate_tid",
+                     "message": "Ye TID pehle use ho chuka hai."}
+    c.close()
+    if cur.rowcount != 1:
+        return 409, {"ok": False, "error": "order_not_pending",
+                     "order_code": o["code"] or ""}
+    ok, msg = fulfill_web_order(o["id"])
+    log.info("Payment mail match: %s Rs %s TID %s -> order %s delivered=%s",
+             method, amount, tid, o["code"], ok)
+    return 200, {"ok": True, "matched": True, "order_code": o["code"] or "",
+                 "delivered": bool(ok), "message": msg}
+
+
+def handle_admin_order_action(headers=None, code="", action=""):
+    """POST /api/admin/order/:code/approve|reject — admin session.
+    Approve: pending manual order ko paid karke auto deliver (fulfill).
+    Reject: pending order rejected. Delivered order kabhi nahi badalta."""
+    u, err = _admin_session_user(headers or {})
+    if err:
+        return err
+    code = (code or "").strip()
+    c = db(); o = c.execute("SELECT * FROM orders WHERE code=?", (code,)).fetchone(); c.close()
+    if not o:
+        return 404, {"ok": False, "error": "order nahi mila"}
+    if action == "reject":
+        c = db()
+        cur = c.execute("UPDATE orders SET status='rejected' WHERE id=? AND status='pending'",
+                        (o["id"],))
+        c.commit(); c.close()
+        if cur.rowcount != 1:
+            return 400, {"ok": False, "error": f"order status {o['status']} hai — reject sirf pending par hota hai"}
+        return 200, {"ok": True, "order_code": code, "status": "rejected"}
+    if action == "approve":
+        if o["status"] == "delivered":
+            return 200, {"ok": True, "order_code": code, "status": "delivered",
+                         "message": "already delivered"}
+        c = db()
+        cur = c.execute("UPDATE orders SET status='zurva_processing' WHERE id=? "
+                        "AND status IN ('pending','ahm7_pending')", (o["id"],))
+        c.commit(); c.close()
+        if cur.rowcount != 1 and o["status"] != "zurva_processing":
+            return 400, {"ok": False, "error": f"order status {o['status']} hai — approve nahi ho sakta"}
+        ok, msg = fulfill_web_order(o["id"])
+        c = db(); o2 = c.execute("SELECT status FROM orders WHERE id=?", (o["id"],)).fetchone(); c.close()
+        return 200, {"ok": bool(ok), "order_code": code,
+                     "status": o2["status"] if o2 else o["status"], "message": msg}
+    return 404, {"ok": False, "error": "not found"}
+
 
 def handle_ahm7_retry(data, headers=None):
     """POST /api/ahm7-retry — paid-pending web order dobara fulfill karo
