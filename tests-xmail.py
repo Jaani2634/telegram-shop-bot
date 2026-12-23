@@ -72,5 +72,42 @@ async def run_callbacks():
 
 asyncio.run(run_callbacks())
 
+# API base default sahi hai
+check("xmail api base /xmail/api", bot.XMAIL_API_BASE.endswith("/xmail/api"), bot.XMAIL_API_BASE)
+check("xmail poll interval 30-60", 30 <= bot.XMAIL_POLL_SECONDS <= 60)
+
+# Auto notification poller: baseline par spam nahi, nayi mail aik dafa
+_inbox = {"mails": [{"id": "old1", "subject": "Purani mail", "from": "x@y.com"}]}
+def fake_api2(path):
+    if path.startswith("/random-domains"):
+        return {"domains": ["mailflare.pheonixshop.store"]}
+    if path.endswith("/?page=1&limit=50"):
+        return {"emails": list(_inbox["mails"])}
+    if path.endswith("/new1"):
+        return {"id": "new1", "subject": "Verify code", "from": "svc@example.com",
+                "text": "Your OTP is 998877"}
+    raise AssertionError(path)
+bot._xmail_api_get = fake_api2
+_c = bot.db(); _c.execute("DELETE FROM xmail_addresses WHERE user_id IN (111,222)")
+_c.commit(); _c.close()
+sent_msgs = []
+def fake_send(uid, text):
+    sent_msgs.append((uid, text)); return True
+
+pu, pd = bot.xmail_new_address(333)  # baseline: old1 seen, notify nahi
+check("poller baseline no spam", bot.xmail_poll_once(fake_send) == 0 and not sent_msgs)
+_inbox["mails"].insert(0, {"id": "new1", "subject": "Verify code", "from": "svc@example.com"})
+check("poller new mail notify", bot.xmail_poll_once(fake_send) == 1
+      and sent_msgs[0][0] == 333 and "998877" in sent_msgs[0][1]
+      and "svc@example.com" in sent_msgs[0][1] and "Verify code" in sent_msgs[0][1])
+check("poller duplicate no notify", bot.xmail_poll_once(fake_send) == 0 and len(sent_msgs) == 1)
+
+# Send fail ho to seen mark nahi, agli dafa retry
+_inbox["mails"].insert(0, {"id": "new1b", "subject": "Verify code", "from": "svc@example.com"})
+# new1b detail mock nahi hai, subject se notify hoga; pehle fail, phir success
+check("poller send fail retry pending", bot.xmail_poll_once(lambda u, t: False) == 0)
+check("poller send fail then success", bot.xmail_poll_once(fake_send) == 1)
+check("poller retry duplicate no", bot.xmail_poll_once(fake_send) == 0)
+
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 sys.exit(1 if FAIL else 0)

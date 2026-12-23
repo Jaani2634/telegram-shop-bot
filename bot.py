@@ -458,6 +458,21 @@ def init_db():
         domain TEXT NOT NULL,
         updated_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS xmail_seen_mails(
+        user_id INTEGER NOT NULL,
+        username TEXT NOT NULL,
+        domain TEXT NOT NULL,
+        mail_id TEXT NOT NULL,
+        notified_at TEXT NOT NULL,
+        PRIMARY KEY(user_id, username, domain, mail_id)
+    );
+    CREATE TABLE IF NOT EXISTS xmail_poll_state(
+        user_id INTEGER NOT NULL,
+        username TEXT NOT NULL,
+        domain TEXT NOT NULL,
+        initialized_at TEXT NOT NULL,
+        PRIMARY KEY(user_id, username, domain)
+    );
     CREATE TABLE IF NOT EXISTS stock_events(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         product_id INTEGER NOT NULL,
@@ -2162,7 +2177,11 @@ def menu_kb(uid=None):
     ])
 
 # ---------- xmail temp mail ----------
-XMAIL_API_BASE = os.getenv("XMAIL_API_BASE", "https://pheonixshop.store/api").rstrip("/")
+XMAIL_API_BASE = os.getenv("XMAIL_API_BASE", "https://pheonixshop.store/xmail/api").rstrip("/")
+try:
+    XMAIL_POLL_SECONDS = max(30, min(60, int(os.getenv("XMAIL_POLL_SECONDS", "45"))))
+except ValueError:
+    XMAIL_POLL_SECONDS = 45
 XMAIL_FALLBACK_DOMAINS = ["mailflare.pheonixshop.store"]
 
 def _xmail_api_get(path):
@@ -2198,6 +2217,10 @@ def xmail_new_address(uid, custom=None):
     user = custom or "".join(random.choices(string.ascii_lowercase + string.digits, k=10))
     user = re.sub(r"[^a-z0-9._-]", "", str(user).lower().split("@")[0])[:30] or "user"
     xmail_save_address(uid, user, domain)
+    try:  # purani mails baseline, sirf is ke baad wali nayi mail notify hogi
+        _xmail_poll_init(uid, user, domain, xmail_fetch_inbox(user, domain))
+    except Exception:
+        pass
     return user, domain
 
 def xmail_fetch_inbox(user, domain):
@@ -2218,6 +2241,118 @@ def xmail_find_otp(text):
 def _xm_esc(v):
     return _html.escape(str(v or ""))
 
+def _xmail_mail_id(m):
+    return str(m.get("id") or m.get("mail_id") or m.get("uid") or "") if isinstance(m, dict) else ""
+
+def xmail_mark_seen(uid, user, domain, mail_ids):
+    ids = [str(i) for i in mail_ids if str(i or "")]
+    if not ids:
+        return
+    c = db()
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    c.executemany("INSERT OR IGNORE INTO xmail_seen_mails(user_id,username,domain,mail_id,notified_at) VALUES(?,?,?,?,?)",
+                  [(uid, user, domain, i, now) for i in ids])
+    c.commit(); c.close()
+
+def xmail_seen_ids(uid, user, domain):
+    c = db()
+    rows = c.execute("SELECT mail_id FROM xmail_seen_mails WHERE user_id=? AND username=? AND domain=?",
+                     (uid, user, domain)).fetchall()
+    c.close()
+    return {r["mail_id"] for r in rows}
+
+def _xmail_poll_initialized(uid, user, domain):
+    c = db()
+    r = c.execute("SELECT 1 FROM xmail_poll_state WHERE user_id=? AND username=? AND domain=?",
+                  (uid, user, domain)).fetchone()
+    c.close()
+    return bool(r)
+
+def _xmail_poll_init(uid, user, domain, mails):
+    """Pehli dafa purani mails seen mark karo, notification spam na ho."""
+    xmail_mark_seen(uid, user, domain, [_xmail_mail_id(m) for m in mails])
+    c = db()
+    c.execute("INSERT OR IGNORE INTO xmail_poll_state(user_id,username,domain,initialized_at) VALUES(?,?,?,?)",
+              (uid, user, domain, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+    c.commit(); c.close()
+
+def xmail_notification_text(user, domain, mail, detail=None):
+    m = detail if isinstance(detail, dict) and detail else mail
+    if isinstance(m, dict) and isinstance(m.get("email"), dict):
+        m = m["email"]
+    subject = m.get("subject") or mail.get("subject") or "(no subject)"
+    sender = m.get("from") or m.get("sender") or mail.get("from") or mail.get("sender") or ""
+    body = m.get("text") or m.get("body") or m.get("html") or mail.get("text") or ""
+    body = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", str(body))).strip()
+    otp = xmail_find_otp(str(subject) + " " + body)
+    text = (f"📬 <b>Nayi mail aayi hai!</b>\n"
+            f"To: <code>{_xm_esc(user)}@{_xm_esc(domain)}</code>\n"
+            f"From: {_xm_esc(sender)}\nSubject: <b>{_xm_esc(subject)}</b>\n")
+    if otp:
+        text += f"\n🔑 OTP Code: <code>{otp}</code>\n"
+    if body:
+        text += f"\n{_xm_esc(body[:500])}"
+    text += "\n\nPoori mail ke liye /xmail → Inbox check karein."
+    return text
+
+def _xmail_send_telegram(uid, text):
+    try:
+        _zurva_run_on_loop(
+            PTB_APP.bot.send_message(uid, text, parse_mode="HTML"), timeout=30)
+        return True
+    except Exception as e:
+        log.warning("xmail notification send fail (user %s): %s", uid, e)
+        return False
+
+def xmail_poll_once(send_fn=None):
+    """Har xmail user ka inbox check karo, nayi mail par notification.
+    Returns bheji gayi notifications ki tadaad. Test ke liye send_fn injectable."""
+    send_fn = send_fn or _xmail_send_telegram
+    c = db()
+    rows = c.execute("SELECT user_id,username,domain FROM xmail_addresses").fetchall()
+    c.close()
+    sent = 0
+    for row in rows:
+        uid, user, domain = row["user_id"], row["username"], row["domain"]
+        try:
+            mails = xmail_fetch_inbox(user, domain)
+        except Exception as e:
+            log.warning("xmail poll inbox fail (%s@%s): %s", user, domain, e)
+            continue
+        if not _xmail_poll_initialized(uid, user, domain):
+            _xmail_poll_init(uid, user, domain, mails)
+            continue
+        seen = xmail_seen_ids(uid, user, domain)
+        for mail in reversed(mails):  # purani pehle, nayi baad mein
+            mid = _xmail_mail_id(mail)
+            if not mid or mid in seen:
+                continue
+            detail = None
+            try:
+                detail = xmail_fetch_mail(user, domain, mid)
+            except Exception:
+                detail = None
+            if send_fn(uid, xmail_notification_text(user, domain, mail, detail)):
+                xmail_mark_seen(uid, user, domain, [mid])
+                seen.add(mid)
+                sent += 1
+    return sent
+
+def _xmail_poller_loop():
+    import time as _time
+    while True:
+        try:
+            _time.sleep(XMAIL_POLL_SECONDS)
+            if PTB_APP is None or PTB_LOOP is None or PTB_LOOP.is_closed():
+                continue
+            xmail_poll_once()
+        except Exception:
+            log.exception("xmail poller error (retry)")
+
+def start_xmail_poller():
+    threading.Thread(target=_xmail_poller_loop, daemon=True).start()
+    log.info("xmail poller started (har %ss)", XMAIL_POLL_SECONDS)
+
 def xmail_kb():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📧 Naya temp mail", callback_data="xm_new")],
@@ -2229,7 +2364,7 @@ def xmail_kb():
 
 def xmail_address_text(user, domain):
     return (f"📧 Aapka temp mail address:\n<code>{_xm_esc(user)}@{_xm_esc(domain)}</code>\n\n"
-            "Address par tap karke copy kar lein. Mail aane par Inbox check dabayein.")
+            "Address par tap karke copy kar lein. Nayi mail aate hi yahan auto notification aayegi.")
 
 async def xmail_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
@@ -2248,6 +2383,7 @@ async def _xmail_show_inbox(q, context, uid):
     except Exception:
         await q.edit_message_text("⚠️ Inbox load nahi hua, thodi dair baad Refresh karein.", reply_markup=xmail_kb())
         return
+    _xmail_poll_init(uid, user, domain, mails)  # khud dekhi mail ki dobara notification na aaye
     context.user_data["xmail_ids"] = [m.get("id") for m in mails[:10]]
     if not mails:
         await q.edit_message_text(
@@ -7870,6 +8006,7 @@ def main():
     PTB_APP = app  # IPN HTTP thread ko bot chahiye hota hai (delivery msgs ke liye)
     start_outbox_poller()  # WhatsApp bot ki taraf se Telegram admin notify + WA delivery queue
     start_payment_mail_watcher()  # 30s NayaPay/Easypaisa mail -> auto delivery
+    start_xmail_poller()  # har 30-60s xmail inbox -> nayi mail Telegram notification
 
     add_prod = ConversationHandler(
         entry_points=[CommandHandler("addproduct", addproduct_start)],
