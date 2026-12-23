@@ -2235,11 +2235,135 @@ def xmail_fetch_mail(user, domain, mid):
     return _xmail_api_get(f"/email/{_q(domain)}/{_q(user)}/{_q(str(mid))}")
 
 def xmail_find_otp(text):
-    m = re.search(r"\b(\d{4,8})\b", text or "")
+    t = str(text or "")
+    m = re.search(r"(?i)(?:otp|code|verification|verify|pin)[^0-9]{0,40}(\d{4,8})\b", t)
+    if m:
+        return m.group(1)
+    m = re.search(r"\b(\d{6})\b", t) or re.search(r"\b(\d{4,8})\b", t)
     return m.group(1) if m else None
 
 def _xm_esc(v):
     return _html.escape(str(v or ""))
+
+def _xmail_unwrap(m):
+    """Detail API kabhi {email:{...}} / {data:{...}} mein lapeta hota hai."""
+    seen = 0
+    while isinstance(m, dict) and seen < 3:
+        inner = None
+        for k in ("email", "data", "message", "result"):
+            if isinstance(m.get(k), dict) and (m[k].get("subject") or m[k].get("body")
+                                              or m[k].get("html_body") or m[k].get("sender")):
+                inner = m[k]; break
+        if inner is None:
+            break
+        m = inner; seen += 1
+    return m if isinstance(m, dict) else {}
+
+def _xmail_html_to_text(raw):
+    t = str(raw or "")
+    t = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", t)
+    t = re.sub(r"(?i)<br\s*/?>", "\n", t)
+    t = re.sub(r"(?i)</(p|div|tr|li|h[1-6])>", "\n", t)
+    t = re.sub(r"<[^>]+>", " ", t)
+    t = _html.unescape(t)
+    t = re.sub(r"[ \t]+", " ", t)
+    t = re.sub(r"\n\s*\n+", "\n\n", t)
+    return t.strip()
+
+def _xmail_extract_links(*sources):
+    links = []
+    for src in sources:
+        t = _html.unescape(str(src or ""))
+        for u in re.findall(r'href\s*=\s*["\'](https?://[^"\'\s]+)["\']', t, re.I):
+            if u not in links:
+                links.append(u)
+        for u in re.findall(r'https?://[^\s<>"\')]+', t):
+            u = u.rstrip(".,;")
+            if u not in links:
+                links.append(u)
+    return links[:5]
+
+def xmail_mail_parts(mail, detail=None):
+    """Detail API asal fields: subject, sender, date, body, html_body.
+    Purane/alternate naam bhi qabool hain taake koi mail khali na khule."""
+    m = _xmail_unwrap(detail) if detail else {}
+    base = _xmail_unwrap(mail)
+    def pick(*keys):
+        for src in (m, base):
+            for k in keys:
+                if src.get(k):
+                    return src[k]
+        return ""
+    subject = pick("subject") or "(no subject)"
+    sender = pick("sender", "from", "from_address", "sender_email")
+    date = pick("date", "received_at", "created_at", "time")
+    raw_body = pick("text", "body", "text_body", "plain_text", "content",
+                    "html_body", "html", "snippet", "preview")
+    html_src = pick("html_body", "html")
+    body = _xmail_html_to_text(raw_body) if "<" in str(raw_body) else str(raw_body or "").strip()
+    links = _xmail_extract_links(html_src, raw_body, body)
+    otp = xmail_find_otp(str(subject) + "\n" + body)
+    return {"subject": str(subject), "sender": str(sender), "date": str(date),
+            "body": body, "links": links, "otp": otp}
+
+def _xmail_chunks(text, limit=3200):
+    """Lambi body ko Telegram limit (4096) se chhote parts mein todo."""
+    text = str(text or "")
+    if len(text) <= limit:
+        return [text] if text else []
+    parts, rest = [], text
+    while len(rest) > limit:
+        cut = rest.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = rest.rfind(" ", 0, limit)
+        if cut < limit // 2:
+            cut = limit
+        parts.append(rest[:cut].strip())
+        rest = rest[cut:].strip()
+    if rest:
+        parts.append(rest)
+    return [x for x in parts if x]
+
+def xmail_full_mail_texts(user, domain, mail, detail=None, header="📬 <b>Nayi mail aayi hai!</b>"):
+    """Full mail ke message parts. Code sab se upar <code> mein hai:
+    Telegram bot clipboard par khud copy nahi kar sakta, lekin <code>
+    par tap karne se code copy ho jata hai."""
+    parts = xmail_mail_parts(mail, detail)
+    head = (f"{header}\n"
+            f"To: <code>{_xm_esc(user)}@{_xm_esc(domain)}</code>\n"
+            f"From: {_xm_esc(parts['sender'])}\n"
+            f"Subject: <b>{_xm_esc(parts['subject'])}</b>\n")
+    if parts["date"]:
+        head += f"Date: {_xm_esc(parts['date'])}\n"
+    if parts["otp"]:
+        head += (f"\n🔑 <b>Code:</b>\n<code>{parts['otp']}</code>\n"
+                 "👆 Code par tap karo, copy ho jayega.\n")
+    body = parts["body"] or "(mail body khali hai)"
+    chunks = _xmail_chunks(body)
+    texts = [head + "\n" + _xm_esc(chunks[0])]
+    for i, ch in enumerate(chunks[1:], 2):
+        texts.append(f"📩 Mail (hissa {i}/{len(chunks)}):\n\n{_xm_esc(ch)}")
+    if len(chunks) > 1:
+        texts[0] += f"\n\n… baqi hissa neeche hai (kul {len(chunks)} hisse)"
+    return texts
+
+_XMAIL_OPEN_TOKENS = {}
+def _xmail_open_callback(uid, user, domain, mid):
+    data = f"xm_open_{mid}"
+    if len(data.encode()) <= 64:
+        return data
+    token = hashlib.sha1(f"{uid}|{user}|{domain}|{mid}".encode()).hexdigest()[:16]
+    _XMAIL_OPEN_TOKENS[token] = (uid, user, domain, str(mid))
+    return f"xm_open_t_{token}"
+
+def _xmail_mail_kb(uid, user, domain, mid, links=None, extra_rows=None):
+    rows = [[InlineKeyboardButton("📩 Mail kholo",
+                                  callback_data=_xmail_open_callback(uid, user, domain, mid))]]
+    for i, u in enumerate(links or [], 1):
+        label = re.sub(r"^https?://(www\.)?", "", u).split("/")[0][:30]
+        rows.append([InlineKeyboardButton(f"🔗 {label or ('Link ' + str(i))}", url=u)])
+    rows.extend(extra_rows or [])
+    return InlineKeyboardMarkup(rows)
 
 def _xmail_mail_id(m):
     return str(m.get("id") or m.get("mail_id") or m.get("uid") or "") if isinstance(m, dict) else ""
@@ -2277,32 +2401,28 @@ def _xmail_poll_init(uid, user, domain, mails):
     c.commit(); c.close()
 
 def xmail_notification_text(user, domain, mail, detail=None):
-    m = detail if isinstance(detail, dict) and detail else mail
-    if isinstance(m, dict) and isinstance(m.get("email"), dict):
-        m = m["email"]
-    subject = m.get("subject") or mail.get("subject") or "(no subject)"
-    sender = m.get("from") or m.get("sender") or mail.get("from") or mail.get("sender") or ""
-    body = m.get("text") or m.get("body") or m.get("html") or mail.get("text") or ""
-    body = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", str(body))).strip()
-    otp = xmail_find_otp(str(subject) + " " + body)
-    text = (f"📬 <b>Nayi mail aayi hai!</b>\n"
-            f"To: <code>{_xm_esc(user)}@{_xm_esc(domain)}</code>\n"
-            f"From: {_xm_esc(sender)}\nSubject: <b>{_xm_esc(subject)}</b>\n")
-    if otp:
-        text += f"\n🔑 OTP Code: <code>{otp}</code>\n"
-    if body:
-        text += f"\n{_xm_esc(body[:500])}"
-    text += "\n\nPoori mail ke liye /xmail → Inbox check karein."
-    return text
+    return "\n\n".join(xmail_full_mail_texts(user, domain, mail, detail))
 
-def _xmail_send_telegram(uid, text):
+def _xmail_send_telegram(uid, text, reply_markup=None):
     try:
         _zurva_run_on_loop(
-            PTB_APP.bot.send_message(uid, text, parse_mode="HTML"), timeout=30)
+            PTB_APP.bot.send_message(uid, text, parse_mode="HTML",
+                                     reply_markup=reply_markup), timeout=30)
         return True
     except Exception as e:
         log.warning("xmail notification send fail (user %s): %s", uid, e)
         return False
+
+def _xmail_call_send(send_fn, uid, text, reply_markup=None):
+    """Test send_fn sirf (uid, text) bhi ho sakta hai."""
+    import inspect as _inspect
+    try:
+        n = len(_inspect.signature(send_fn).parameters)
+    except (TypeError, ValueError):
+        n = 3
+    if n >= 3:
+        return send_fn(uid, text, reply_markup)
+    return send_fn(uid, text)
 
 def xmail_poll_once(send_fn=None):
     """Har xmail user ka inbox check karo, nayi mail par notification.
@@ -2332,7 +2452,15 @@ def xmail_poll_once(send_fn=None):
                 detail = xmail_fetch_mail(user, domain, mid)
             except Exception:
                 detail = None
-            if send_fn(uid, xmail_notification_text(user, domain, mail, detail)):
+            texts = xmail_full_mail_texts(user, domain, mail, detail)
+            kb = _xmail_mail_kb(uid, user, domain, mid,
+                                xmail_mail_parts(mail, detail)["links"])
+            ok = True
+            for i, text in enumerate(texts):
+                if not _xmail_call_send(send_fn, uid, text, kb if i == 0 else None):
+                    ok = False
+                    break
+            if ok:
                 xmail_mark_seen(uid, user, domain, [mid])
                 seen.add(mid)
                 sent += 1
@@ -2390,42 +2518,48 @@ async def _xmail_show_inbox(q, context, uid):
             f"📭 <code>{_xm_esc(user)}@{_xm_esc(domain)}</code> par abhi koi mail nahi aayi.\nRefresh ke liye Inbox check dobara dabayein.",
             parse_mode="HTML", reply_markup=xmail_kb())
         return
-    rows = [[InlineKeyboardButton(f"✉️ {(m.get('subject') or '(no subject)')[:40]}",
-                                  callback_data=f"xm_mail_{i}")]
+    rows = [[InlineKeyboardButton(
+                f"📩 Mail kholo: {(m.get('subject') or '(no subject)')[:32]}",
+                callback_data=f"xm_mail_{i}")]
             for i, m in enumerate(mails[:10])]
     rows.append([InlineKeyboardButton("🔄 Refresh", callback_data="xm_inbox")])
     rows.append([InlineKeyboardButton("⬅ xmail Menu", callback_data="menu_xmail")])
-    await q.edit_message_text(
-        f"📬 Inbox: <code>{_xm_esc(user)}@{_xm_esc(domain)}</code>\n{len(mails)} mail(s). Kholne ke liye tap karein:",
-        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(rows))
+    lines = [f"📬 Inbox: <code>{_xm_esc(user)}@{_xm_esc(domain)}</code>",
+             f"{len(mails)} mail(s). Full mail ke liye neeche button dabayein:"]
+    for i, m in enumerate(mails[:10], 1):
+        lines.append(f"\n{i}. <b>{_xm_esc(m.get('subject') or '(no subject)')}</b>"
+                     f"\nFrom: {_xm_esc(m.get('sender') or m.get('from') or '')}")
+    await q.edit_message_text("\n".join(lines), parse_mode="HTML",
+                              reply_markup=InlineKeyboardMarkup(rows))
 
-async def _xmail_show_mail(q, context, uid, idx):
+async def _xmail_show_mail(q, context, uid, idx=None, mid=None):
     addr = xmail_get_address(uid)
     ids = context.user_data.get("xmail_ids") or []
-    if not addr or idx >= len(ids):
+    if mid is None:
+        if not addr or idx is None or idx >= len(ids):
+            await q.edit_message_text("Pehle Inbox check karein.", reply_markup=xmail_kb())
+            return
+        mid = ids[idx]
+    if not addr:
         await q.edit_message_text("Pehle Inbox check karein.", reply_markup=xmail_kb())
         return
     user, domain = addr
     try:
-        m = await asyncio.to_thread(xmail_fetch_mail, user, domain, ids[idx])
+        m = await asyncio.to_thread(xmail_fetch_mail, user, domain, mid)
     except Exception:
         await q.edit_message_text("⚠️ Mail load nahi hui, dobara try karein.", reply_markup=xmail_kb())
         return
-    if isinstance(m, dict) and "email" in m:
-        m = m["email"]
-    body = m.get("text") or m.get("body") or m.get("html") or ""
-    body = re.sub(r"<[^>]+>", " ", str(body))
-    body = re.sub(r"\s+", " ", body).strip()[:3000]
-    otp = xmail_find_otp((m.get("subject") or "") + " " + body)
-    text = f"✉️ <b>{_xm_esc(m.get('subject') or '(no subject)')}</b>\nFrom: {_xm_esc(m.get('from') or m.get('sender') or '')}\n"
-    if otp:
-        text += f"\n🔑 OTP Code: <code>{otp}</code>\n"
-    text += f"\n{_xm_esc(body)}"
-    kb = InlineKeyboardMarkup([
+    parts = xmail_mail_parts({}, m)
+    texts = xmail_full_mail_texts(user, domain, {}, m, header="📩 <b>Full mail</b>")
+    kb = _xmail_mail_kb(uid, user, domain, mid, parts["links"], extra_rows=[
         [InlineKeyboardButton("🔄 Inbox / Refresh", callback_data="xm_inbox")],
         [InlineKeyboardButton("⬅ xmail Menu", callback_data="menu_xmail")],
     ])
-    await q.edit_message_text(text, parse_mode="HTML", reply_markup=kb)
+    await q.edit_message_text(texts[0], parse_mode="HTML", reply_markup=kb)
+    for extra in texts[1:]:
+        msg = getattr(q, "message", None)
+        if msg is not None:
+            await msg.reply_text(extra, parse_mode="HTML")
 
 async def _xmail_callback(q, context, uid, data):
     """True agar xmail callback handle ho gaya."""
@@ -2452,7 +2586,16 @@ async def _xmail_callback(q, context, uid, data):
             idx = int(data.rsplit("_", 1)[1])
         except ValueError:
             return False
-        await _xmail_show_mail(q, context, uid, idx)
+        await _xmail_show_mail(q, context, uid, idx=idx)
+    elif data.startswith("xm_open_t_"):
+        hit = _XMAIL_OPEN_TOKENS.get(data[len("xm_open_t_"):])
+        if not hit or hit[0] != uid:
+            await q.edit_message_text("Ye mail link purana ho gaya hai. /xmail → Inbox check karein.",
+                                      reply_markup=xmail_kb())
+            return True
+        await _xmail_show_mail(q, context, uid, mid=hit[3])
+    elif data.startswith("xm_open_"):
+        await _xmail_show_mail(q, context, uid, mid=data[len("xm_open_"):])
     else:
         return False
     return True

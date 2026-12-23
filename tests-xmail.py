@@ -21,8 +21,11 @@ def fake_api(path):
     if path.endswith("/?page=1&limit=50"):
         return {"emails": [{"id": "m1", "subject": "Your code 482913"}]}
     if path.endswith("/m1"):
-        return {"id": "m1", "subject": "Your code", "from": "a@b.com",
-                "text": "Your OTP is 482913 do not share"}
+        # Asal detail API fields: sender + html_body (text nahi hota)
+        return {"id": "m1", "subject": "Your code", "sender": "a@b.com",
+                "date": "23 Dec 2026",
+                "html_body": "<p>Your OTP is <b>482913</b></p>"
+                             "<p>Confirm: <a href='https://example.com/confirm?x=1'>here</a></p>"}
     raise AssertionError(path)
 bot._xmail_api_get = fake_api
 
@@ -39,7 +42,10 @@ check("xmail custom username", u2 == "junaid.123" and bot.xmail_get_address(222)
 mails = bot.xmail_fetch_inbox(user, domain)
 check("xmail inbox", len(mails) == 1 and mails[0]["id"] == "m1")
 m = bot.xmail_fetch_mail(user, domain, "m1")
-check("xmail mail otp", bot.xmail_find_otp(m["subject"] + " " + m["text"]) == "482913")
+_parts = bot.xmail_mail_parts({}, m)
+check("xmail html_body parse", "482913" in _parts["body"] and "<p>" not in _parts["body"]
+      and _parts["sender"] == "a@b.com" and _parts["otp"] == "482913")
+check("xmail link extract", _parts["links"] == ["https://example.com/confirm?x=1"])
 
 # Main menu button + xmail keyboard
 kb = bot.menu_kb(111).inline_keyboard
@@ -62,9 +68,17 @@ async def run_callbacks():
     ok = await bot._xmail_callback(q, ctx, 111, "xm_mine")
     check("callback xm_mine address", ok and f"{user}@{domain}" in q.text)
     ok = await bot._xmail_callback(q, ctx, 111, "xm_inbox")
-    check("callback xm_inbox list", ok and "Inbox" in q.text and ctx.user_data.get("xmail_ids") == ["m1"])
+    check("callback xm_inbox list", ok and "Inbox" in q.text and ctx.user_data.get("xmail_ids") == ["m1"]
+          and any(b.text.startswith("📩 Mail kholo") for row in q.kb.inline_keyboard for b in row))
     ok = await bot._xmail_callback(q, ctx, 111, "xm_mail_0")
-    check("callback xm_mail otp highlight", ok and "482913" in q.text and "OTP Code" in q.text)
+    check("callback xm_mail full+code copy", ok and "<code>482913</code>" in q.text
+      and "tap karo, copy ho jayega" in q.text and "Confirm" in q.text)
+    _btns = [b for row in q.kb.inline_keyboard for b in row]
+    check("callback xm_mail kholo+link buttons",
+          any(b.text.startswith("📩 Mail kholo") for b in _btns)
+          and any(getattr(b, "url", None) == "https://example.com/confirm?x=1" for b in _btns))
+    ok = await bot._xmail_callback(q, ctx, 111, "xm_open_m1")
+    check("callback xm_open full mail", ok and "Full mail" in q.text and "482913" in q.text)
     ok = await bot._xmail_callback(q, ctx, 111, "xm_custom")
     check("callback xm_custom awaiting", ok and ctx.user_data.get("awaiting") == "xmail_custom")
     ok = await bot._xmail_callback(q, ctx, 111, "menu_products")
@@ -108,6 +122,17 @@ _inbox["mails"].insert(0, {"id": "new1b", "subject": "Verify code", "from": "svc
 check("poller send fail retry pending", bot.xmail_poll_once(lambda u, t: False) == 0)
 check("poller send fail then success", bot.xmail_poll_once(fake_send) == 1)
 check("poller retry duplicate no", bot.xmail_poll_once(fake_send) == 0)
+
+# Lambi body parts mein, har part Telegram limit ke andar
+_long = {"subject": "Long", "sender": "s@x.com", "body": ("Line text yahan hai. " * 600)}
+_texts = bot.xmail_full_mail_texts("u", "d.com", {}, _long)
+check("xmail long body chunks", len(_texts) > 1 and all(len(t) <= 4096 for t in _texts))
+# Notification sirf subject nahi, full body + code upar
+_notif = bot.xmail_notification_text("u", "d.com", {"subject": "Verify"},
+        {"subject": "Verify", "sender": "svc@x.com",
+         "html_body": "<p>Code 112233 hai</p><p>Poori tafseel yahan hai dost</p>"})
+check("xmail notification full body", "Poori tafseel" in _notif
+      and _notif.index("<code>112233</code>") < _notif.index("Poori tafseel"))
 
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 sys.exit(1 if FAIL else 0)
