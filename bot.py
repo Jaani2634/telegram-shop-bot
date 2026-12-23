@@ -909,7 +909,7 @@ def start_health_server():
                     log.info("Zurvapay %s: code=%s, redirecting to order page", kind, code)
                 except Exception:
                     log.exception("Zurvapay redirect handler crashed")
-                    target = "https://retailshop.pages.dev/"
+                    target = "https://pheonixshop.store/"
                 self.send_response(302)
                 self.send_header("Location", target)
                 self.send_header("Content-Length", "0")
@@ -3070,8 +3070,9 @@ def _web_order_url(o):
         base = (o["success_base"] or "").strip().rstrip("/")
     except Exception:
         base = ""
-    if base not in ("https://retailshop.pages.dev", "https://retail-shop.online"):
-        base = "https://retailshop.pages.dev"
+    if base not in ("https://retailshop.pages.dev", "https://retail-shop.online",
+                    "https://pheonixshop.store", "https://www.pheonixshop.store"):
+        base = "https://pheonixshop.store"
     try:
         token = o["delivery_token"] or ""
         code = o["code"] or ""
@@ -3226,7 +3227,7 @@ def zurvapay_redirect_target(kind, code):
     home jab order na mile. kind 'success' ya 'cancel' — dono order page
     pe jate hain, taake customer apna order code + status dekh sake."""
     code = str(code or "").strip().upper()
-    home = "https://retailshop.pages.dev/"
+    home = "https://pheonixshop.store/"
     if not code:
         return home
     try:
@@ -3245,8 +3246,9 @@ def zurvapay_redirect_target(kind, code):
         base = (o["success_base"] or "").strip().rstrip("/")
     except Exception:
         base = ""
-    if base not in ("https://retailshop.pages.dev", "https://retail-shop.online"):
-        base = "https://retailshop.pages.dev"
+    if base not in ("https://retailshop.pages.dev", "https://retail-shop.online",
+                    "https://pheonixshop.store", "https://www.pheonixshop.store"):
+        base = "https://pheonixshop.store"
     if not token:
         return home
     return f"{base}/order.html?code={code}&token={token}"
@@ -3511,7 +3513,7 @@ def handle_order_status(code, token, headers=None, client_ip=""):
         _pm = (o["payment_method"] or "").lower()
     except Exception:
         _pm = ""
-    if status == "pending" and _pm.startswith("manual"):
+    if status == "pending" and _pm in ("nayapay", "easypaisa", "manual", "manual_nayapay_easypaisa"):
         out["status"] = "manual_pending"
         out["payment_method"] = o["payment_method"]
         out["pay_number"] = MANUAL_PAY_NUMBER
@@ -5646,21 +5648,74 @@ def handle_web_checkout(data, headers=None):
     # pending banta hai; payment mail match hone par auto deliver hota
     # hai (handle_payment_mail_match). Amount exact server-side hai.
     pay_method = str(data.get("payment_method") or "zurvapay").strip().lower()
-    if pay_method in ("manual", "nayapay", "easypaisa", "manual_nayapay_easypaisa"):
-        pay_method = "manual_nayapay_easypaisa"
-    elif pay_method != "zurvapay":
+    if pay_method in ("manual", "manual_nayapay_easypaisa"):
+        pay_method = "nayapay"
+    elif pay_method not in ("nayapay", "easypaisa", "zurvapay"):
         return 400, {"ok": False, "error": "payment_method ghalat hai"}
-    code = gen_order_code()
-    token = _gen_delivery_token()
-    _pm_label = ("NayaPay/Easypaisa (web)" if pay_method.startswith("manual")
-                 else "Zurvapay (web)")
-    oid = create_order(0, contact, [{"pid": ln["pid"], "qty": ln["qty"]} for ln in lines],
-                       pay_method, f"Rs {total} via {_pm_label}",
-                       pay_method, total, code, coupon_code, discount, channel="web")
     success_base = str(data.get("success_base") or "").strip().rstrip("/")
     if success_base not in ("https://retailshop.pages.dev", "https://retail-shop.online",
                             "https://pheonixshop.store", "https://www.pheonixshop.store"):
         success_base = "https://pheonixshop.store"
+    # Duplicate pending rokna: wohi buyer + wohi items + wohi amount/method
+    # ka pending order pichle 2 ghante me ho to naya order/link NAHI banta —
+    # existing order page par bhejo. ZurvaPay par purana link expired/device
+    # bound ho sakta hai (403), is liye usi order code par fresh link banao.
+    _items_key = json.dumps([{"pid": ln["pid"], "qty": ln["qty"]} for ln in lines])
+    _c3 = db()
+    if web_user_id:
+        _ex = _c3.execute(
+            "SELECT * FROM orders WHERE channel='web' AND status='pending' "
+            "AND payment_method=? AND amount_pkr=? AND items_json=? AND web_user_id=? "
+            "AND created_at>=? ORDER BY id DESC LIMIT 1",
+            (pay_method, total, _items_key, web_user_id,
+             (datetime.now() - timedelta(hours=2)).strftime("%Y-%m-%d %H:%M"))).fetchone()
+    elif contact:
+        _ex = _c3.execute(
+            "SELECT * FROM orders WHERE channel='web' AND status='pending' "
+            "AND payment_method=? AND amount_pkr=? AND items_json=? "
+            "AND LOWER(web_contact)=LOWER(?) AND created_at>=? ORDER BY id DESC LIMIT 1",
+            (pay_method, total, _items_key, contact,
+             (datetime.now() - timedelta(hours=2)).strftime("%Y-%m-%d %H:%M"))).fetchone()
+    else:
+        _ex = None
+    _c3.close()
+    if _ex is not None and (_ex["delivery_token"] or ""):
+        _ecode, _etok = _ex["code"], _ex["delivery_token"]
+        _ebase = (_ex["success_base"] or success_base).strip().rstrip("/")
+        if _ebase not in ("https://retailshop.pages.dev", "https://retail-shop.online",
+                          "https://pheonixshop.store", "https://www.pheonixshop.store"):
+            _ebase = success_base
+        _eurl = f"{_ebase}/order.html?code={_ecode}&token={_etok}"
+        if pay_method in ("nayapay", "easypaisa"):
+            return 200, {"ok": True, "manual": True, "existing": True,
+                         "payment_method": pay_method, "order_code": _ecode,
+                         "delivery_token": _etok, "order_url": _eurl,
+                         "amount_pkr": total, "pay_number": MANUAL_PAY_NUMBER,
+                         "pay_name": MANUAL_PAY_NAME,
+                         "message": "Ye order pehle se pending hai — dobara order nahi bana."}
+        _zp = _zurvapay_public_base()
+        _url, _err = zurvapay_initiate(
+            _ecode, total, f"RetailShop order {_ecode} — " + ", ".join(labels),
+            "RetailShop Customer", "",
+            success_url=f"{_zp}/zurvapay/success?code={_ecode}" if _zp else None,
+            cancel_url=f"{_zp}/zurvapay/cancel?code={_ecode}" if _zp else None)
+        if _err:
+            return 502, {"ok": False, "existing": True,
+                         "error": f"Payment start nahi ho saki: {_err}",
+                         "order_code": _ecode, "delivery_token": _etok,
+                         "order_url": _eurl}
+        _c4 = db(); _c4.execute("UPDATE orders SET checkout_url=? WHERE id=?", (_url, _ex["id"]))
+        _c4.commit(); _c4.close()
+        return 200, {"ok": True, "existing": True, "checkout_url": _url,
+                     "order_code": _ecode, "delivery_token": _etok,
+                     "order_url": _eurl}
+    code = gen_order_code()
+    token = _gen_delivery_token()
+    _pm_label = {"nayapay": "NayaPay (web)", "easypaisa": "Easypaisa (web)",
+                 "zurvapay": "Zurvapay (web)"}[pay_method]
+    oid = create_order(0, contact, [{"pid": ln["pid"], "qty": ln["qty"]} for ln in lines],
+                       pay_method, f"Rs {total} via {_pm_label}",
+                       pay_method, total, code, coupon_code, discount, channel="web")
     c = db()
     c.execute("UPDATE orders SET delivery_token=?, web_contact=?, web_user_id=?, success_base=? WHERE id=?",
               (token, contact, web_user_id, success_base, oid))
@@ -5673,8 +5728,8 @@ def handle_web_checkout(data, headers=None):
     except Exception as e:
         log.warning("Buyer order email thread start failed (order %s): %s", oid, e)
     order_url = f"{success_base}/order.html?code={code}&token={token}"
-    if pay_method.startswith("manual"):
-        log.info("Web checkout %s: manual NayaPay/Easypaisa pending Rs %s", code, total)
+    if pay_method in ("nayapay", "easypaisa"):
+        log.info("Web checkout %s: manual %s pending Rs %s", code, pay_method, total)
         return 200, {"ok": True, "manual": True, "payment_method": pay_method,
                      "order_code": code, "delivery_token": token,
                      "order_url": order_url, "amount_pkr": total,
@@ -5754,8 +5809,8 @@ def _payment_mail_match_core(data):
         amount = 0
     tid = str(data.get("tid") or data.get("reference") or "").strip()[:80]
     method = str(data.get("method") or "").strip().lower()
-    if method in ("nayapay", "easypaisa", "manual", "manual_nayapay_easypaisa"):
-        method_key = "manual_nayapay_easypaisa"
+    if method in ("nayapay", "easypaisa"):
+        method_key = method
     else:
         return 400, {"ok": False, "error": "method ghalat hai (nayapay/easypaisa)"}
     if amount <= 0 or not tid:
@@ -5775,7 +5830,8 @@ def _payment_mail_match_core(data):
                      "order_code": dup["order_code"] or ""}
     rows = c.execute(
         "SELECT * FROM orders WHERE channel='web' AND status='pending' "
-        "AND payment_method=? AND amount_pkr=? ORDER BY id",
+        "AND payment_method IN (?, 'manual', 'manual_nayapay_easypaisa') "
+        "AND amount_pkr=? ORDER BY id",
         (method_key, amount)).fetchall()
     c.close()
     cands = []

@@ -3,6 +3,8 @@ No real money, no real email (senders disabled), isolated temp DB.
 Run: python3 tests-payment-mail.py
 """
 import os, sys, tempfile
+from datetime import datetime, timezone
+from email.utils import format_datetime
 
 _tmp = tempfile.mkdtemp(prefix="shop-test-")
 os.environ["DB_PATH"] = os.path.join(_tmp, "test-shop.db")
@@ -47,7 +49,7 @@ c = bot.db()
 o = c.execute("SELECT * FROM orders WHERE code=?", (code1,)).fetchone()
 c.close()
 check("manual order pending+method",
-      o["status"] == "pending" and o["payment_method"] == "manual_nayapay_easypaisa"
+      o["status"] == "pending" and o["payment_method"] == "nayapay"
       and o["amount_pkr"] == amt1)
 
 # Order status shows auto-delivery message, no checkout_url
@@ -71,7 +73,7 @@ check("match no secret 401", s == 401)
 # Ambiguous: dusra pending order same amount banao
 s, out2 = bot.handle_web_checkout(
     {"product_id": pid, "contact": "buyer2@example.com",
-     "payment_method": "easypaisa", "success_base": "https://pheonixshop.store"}, H)
+     "payment_method": "nayapay", "success_base": "https://pheonixshop.store"}, H)
 code2 = out2.get("order_code")
 delivered = []
 _orig_fulfill = bot.fulfill_web_order
@@ -95,7 +97,7 @@ c.commit(); c.close()
 
 # Clear match -> approve + deliver (fulfill stub), TID record
 s, out = bot.handle_payment_mail_match(
-    {"amount": amt1, "tid": "TID-OK-1", "method": "easypaisa",
+    {"amount": amt1, "tid": "TID-OK-1", "method": "nayapay",
      "sender_name": "Buyer", "sender_number": "+923001234567"}, H)
 check("clear match delivered", s == 200 and out.get("matched") and out.get("delivered")
       and out.get("order_code") == code1, f"{s} {out}")
@@ -106,7 +108,7 @@ check("matched order paid status", o["status"] == "zurva_processing" and "TID-OK
 
 # Duplicate TID dobara use nahi
 s, out = bot.handle_payment_mail_match(
-    {"amount": amt1, "tid": "TID-OK-1", "method": "easypaisa"}, H)
+    {"amount": amt1, "tid": "TID-OK-1", "method": "nayapay"}, H)
 check("duplicate TID 409", s == 409 and out.get("error") == "duplicate_tid", f"{s} {out}")
 
 # No match (ghalat amount) flag, delivery nahi
@@ -130,7 +132,7 @@ check("old order outside window no match", out.get("reason") == "no_match", f"{s
 # ---------- 30s watcher parser + process (sample mails, asal nahi) ----------
 def _raw_mail(frm, subj, body, mid):
     return (f"From: {frm}\r\nSubject: {subj}\r\nMessage-ID: <{mid}>\r\n"
-            f"Date: Wed, 23 Dec 2026 14:30:00 +0500\r\n"
+            f"Date: {format_datetime(datetime.now(timezone.utc))}\r\n"
             f"Content-Type: text/plain; charset=utf-8\r\n\r\n{body}").encode()
 
 p = bot.parse_payment_mail(
@@ -188,9 +190,9 @@ c = bot.db()
 c.execute("UPDATE orders SET status='rejected' WHERE code=?", (wcode2,))
 c.commit(); c.close()
 res = bot.process_payment_mail(_raw_mail(
-    "Easypaisa <alerts@easypaisa.com.pk>", "Amount credited",
-    f"Rs. {wamt} has been credited to your Easypaisa account. "
-    "Sender: Buyer One 03009998887. TID: EP-OK-77", "ok1@test"))
+    "NayaPay <service@nayapay.com>", "Money received",
+    f"You have received PKR {wamt} from: Buyer One 03009998887. "
+    "Transaction ID: NP-OK-77", "ok1@test"))
 check("watcher clear match delivered", res == f"matched:{wcode1}"
       and len(delivered) == before + 1, res)
 
@@ -226,6 +228,29 @@ c = bot.db(); c.execute("UPDATE orders SET status='delivered' WHERE code=?", (wc
 s, out = bot.handle_admin_order_action(AH, wcode1, "delete")
 check("admin order delete delivered blocked", s == 400, f"{s} {out}")
 
+
+# Separate methods: easypaisa order nayapay mail se match NAHI, easypaisa se hoga
+s, eo = bot.handle_web_checkout({"product_id": pid, "contact": "easyonly@example.com",
+    "payment_method": "easypaisa", "success_base": "https://pheonixshop.store"}, H)
+check("easypaisa stored separate", eo.get("payment_method") == "easypaisa", str(eo))
+s, out = bot.handle_payment_mail_match({"amount": eo["amount_pkr"], "tid": "NP-CROSS-1", "method": "nayapay"}, H)
+check("nayapay mail no cross match easypaisa order", out.get("reason") in ("no_match", "ambiguous"), str(out))
+# Duplicate pending same buyer/items/method -> existing, naya order nahi
+s, eo2 = bot.handle_web_checkout({"product_id": pid, "contact": "easyonly@example.com",
+    "payment_method": "easypaisa", "success_base": "https://pheonixshop.store"}, H)
+check("duplicate pending existing order", eo2.get("existing") and eo2.get("order_code") == eo.get("order_code"), str(eo2))
+# Zurva duplicate -> same order, fresh link
+bot.zurvapay_initiate = lambda *a, **k: ("https://pay.example/fresh", None)
+s, zo1 = bot.handle_web_checkout({"product_id": pid, "contact": "zurva@example.com",
+    "payment_method": "zurvapay", "success_base": "https://pheonixshop.store"}, H)
+s, zo2 = bot.handle_web_checkout({"product_id": pid, "contact": "zurva@example.com",
+    "payment_method": "zurvapay", "success_base": "https://pheonixshop.store"}, H)
+check("zurva duplicate same order fresh link", zo2.get("existing") and zo2.get("order_code") == zo1.get("order_code")
+      and zo2.get("checkout_url") == "https://pay.example/fresh", str(zo2))
+bot.zurvapay_initiate = _orig_init
+# Zurva success redirect pheonixshop order page (root-cause regression)
+tgt = bot.zurvapay_redirect_target("success", zo1.get("order_code"))
+check("zurva redirect pheonix order page", tgt.startswith("https://pheonixshop.store/order.html?code="), tgt)
 
 bot.fulfill_web_order = _orig_fulfill
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
