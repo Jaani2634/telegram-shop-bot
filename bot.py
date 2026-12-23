@@ -26,6 +26,8 @@ import csv
 import json
 import random
 import re
+import string
+import html as _html
 import secrets
 import time
 import sqlite3
@@ -449,6 +451,12 @@ def init_db():
         message_id TEXT PRIMARY KEY,
         result TEXT DEFAULT '',
         processed_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS xmail_addresses(
+        user_id INTEGER PRIMARY KEY,
+        username TEXT NOT NULL,
+        domain TEXT NOT NULL,
+        updated_at TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS stock_events(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2149,8 +2157,170 @@ def menu_kb(uid=None):
          InlineKeyboardButton("💱 Change Payment Method", callback_data="curr_toggle")],
         [InlineKeyboardButton("❓ Help", callback_data="menu_help"),
          InlineKeyboardButton("💬 Support", callback_data="menu_support")],
+        [InlineKeyboardButton("📧 xmail Temp Mail", callback_data="menu_xmail")],
         [InlineKeyboardButton(t(uid or 0, "menu_lang_btn"), callback_data="lang_menu")],
     ])
+
+# ---------- xmail temp mail ----------
+XMAIL_API_BASE = os.getenv("XMAIL_API_BASE", "https://pheonixshop.store/api").rstrip("/")
+XMAIL_FALLBACK_DOMAINS = ["mailflare.pheonixshop.store"]
+
+def _xmail_api_get(path):
+    r = requests.get(XMAIL_API_BASE + path, timeout=20,
+                     headers={"User-Agent": "retailshop-xmail-bot"})
+    r.raise_for_status()
+    return r.json()
+
+def xmail_random_domains():
+    try:
+        d = _xmail_api_get("/random-domains/?limit=50")
+        items = d if isinstance(d, list) else d.get("domains") or d.get("results") or []
+        out = [it if isinstance(it, str) else (it.get("domain") or it.get("name")) for it in items]
+        out = [x for x in out if x]
+        return out or XMAIL_FALLBACK_DOMAINS
+    except Exception:
+        return XMAIL_FALLBACK_DOMAINS
+
+def xmail_save_address(uid, user, domain):
+    c = db()
+    c.execute("INSERT OR REPLACE INTO xmail_addresses(user_id,username,domain,updated_at) VALUES(?,?,?,?)",
+              (uid, user, domain, datetime.now().strftime("%Y-%m-%d %H:%M")))
+    c.commit(); c.close()
+
+def xmail_get_address(uid):
+    c = db()
+    r = c.execute("SELECT username,domain FROM xmail_addresses WHERE user_id=?", (uid,)).fetchone()
+    c.close()
+    return (r["username"], r["domain"]) if r else None
+
+def xmail_new_address(uid, custom=None):
+    domain = random.choice(xmail_random_domains())
+    user = custom or "".join(random.choices(string.ascii_lowercase + string.digits, k=10))
+    user = re.sub(r"[^a-z0-9._-]", "", str(user).lower().split("@")[0])[:30] or "user"
+    xmail_save_address(uid, user, domain)
+    return user, domain
+
+def xmail_fetch_inbox(user, domain):
+    from urllib.parse import quote as _q
+    d = _xmail_api_get(f"/email/{_q(domain)}/{_q(user)}/?page=1&limit=50")
+    if isinstance(d, list):
+        return d
+    return d.get("emails") or d.get("results") or d.get("messages") or []
+
+def xmail_fetch_mail(user, domain, mid):
+    from urllib.parse import quote as _q
+    return _xmail_api_get(f"/email/{_q(domain)}/{_q(user)}/{_q(str(mid))}")
+
+def xmail_find_otp(text):
+    m = re.search(r"\b(\d{4,8})\b", text or "")
+    return m.group(1) if m else None
+
+def _xm_esc(v):
+    return _html.escape(str(v or ""))
+
+def xmail_kb():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📧 Naya temp mail", callback_data="xm_new")],
+        [InlineKeyboardButton("📬 Mera mail", callback_data="xm_mine"),
+         InlineKeyboardButton("🔄 Inbox check", callback_data="xm_inbox")],
+        [InlineKeyboardButton("✏️ Custom username", callback_data="xm_custom")],
+        [InlineKeyboardButton("⬅ Main Menu", callback_data="back_menu")],
+    ])
+
+def xmail_address_text(user, domain):
+    return (f"📧 Aapka temp mail address:\n<code>{_xm_esc(user)}@{_xm_esc(domain)}</code>\n\n"
+            "Address par tap karke copy kar lein. Mail aane par Inbox check dabayein.")
+
+async def xmail_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "📧 <b>xmail</b> — free temp mail, OTP aur signup mails ke liye.\nNeeche se option chunein 👇",
+        parse_mode="HTML", reply_markup=xmail_kb())
+
+async def _xmail_show_inbox(q, context, uid):
+    addr = xmail_get_address(uid)
+    if not addr:
+        user, domain = await asyncio.to_thread(xmail_new_address, uid)
+        await q.edit_message_text(xmail_address_text(user, domain), parse_mode="HTML", reply_markup=xmail_kb())
+        return
+    user, domain = addr
+    try:
+        mails = await asyncio.to_thread(xmail_fetch_inbox, user, domain)
+    except Exception:
+        await q.edit_message_text("⚠️ Inbox load nahi hua, thodi dair baad Refresh karein.", reply_markup=xmail_kb())
+        return
+    context.user_data["xmail_ids"] = [m.get("id") for m in mails[:10]]
+    if not mails:
+        await q.edit_message_text(
+            f"📭 <code>{_xm_esc(user)}@{_xm_esc(domain)}</code> par abhi koi mail nahi aayi.\nRefresh ke liye Inbox check dobara dabayein.",
+            parse_mode="HTML", reply_markup=xmail_kb())
+        return
+    rows = [[InlineKeyboardButton(f"✉️ {(m.get('subject') or '(no subject)')[:40]}",
+                                  callback_data=f"xm_mail_{i}")]
+            for i, m in enumerate(mails[:10])]
+    rows.append([InlineKeyboardButton("🔄 Refresh", callback_data="xm_inbox")])
+    rows.append([InlineKeyboardButton("⬅ xmail Menu", callback_data="menu_xmail")])
+    await q.edit_message_text(
+        f"📬 Inbox: <code>{_xm_esc(user)}@{_xm_esc(domain)}</code>\n{len(mails)} mail(s). Kholne ke liye tap karein:",
+        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(rows))
+
+async def _xmail_show_mail(q, context, uid, idx):
+    addr = xmail_get_address(uid)
+    ids = context.user_data.get("xmail_ids") or []
+    if not addr or idx >= len(ids):
+        await q.edit_message_text("Pehle Inbox check karein.", reply_markup=xmail_kb())
+        return
+    user, domain = addr
+    try:
+        m = await asyncio.to_thread(xmail_fetch_mail, user, domain, ids[idx])
+    except Exception:
+        await q.edit_message_text("⚠️ Mail load nahi hui, dobara try karein.", reply_markup=xmail_kb())
+        return
+    if isinstance(m, dict) and "email" in m:
+        m = m["email"]
+    body = m.get("text") or m.get("body") or m.get("html") or ""
+    body = re.sub(r"<[^>]+>", " ", str(body))
+    body = re.sub(r"\s+", " ", body).strip()[:3000]
+    otp = xmail_find_otp((m.get("subject") or "") + " " + body)
+    text = f"✉️ <b>{_xm_esc(m.get('subject') or '(no subject)')}</b>\nFrom: {_xm_esc(m.get('from') or m.get('sender') or '')}\n"
+    if otp:
+        text += f"\n🔑 OTP Code: <code>{otp}</code>\n"
+    text += f"\n{_xm_esc(body)}"
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔄 Inbox / Refresh", callback_data="xm_inbox")],
+        [InlineKeyboardButton("⬅ xmail Menu", callback_data="menu_xmail")],
+    ])
+    await q.edit_message_text(text, parse_mode="HTML", reply_markup=kb)
+
+async def _xmail_callback(q, context, uid, data):
+    """True agar xmail callback handle ho gaya."""
+    if data == "menu_xmail":
+        await q.edit_message_text(
+            "📧 <b>xmail</b> — free temp mail, OTP aur signup mails ke liye.\nNeeche se option chunein 👇",
+            parse_mode="HTML", reply_markup=xmail_kb())
+    elif data == "xm_new":
+        user, domain = await asyncio.to_thread(xmail_new_address, uid)
+        await q.edit_message_text(xmail_address_text(user, domain), parse_mode="HTML", reply_markup=xmail_kb())
+    elif data == "xm_mine":
+        addr = xmail_get_address(uid)
+        if not addr:
+            addr = await asyncio.to_thread(xmail_new_address, uid)
+        await q.edit_message_text(xmail_address_text(*addr), parse_mode="HTML", reply_markup=xmail_kb())
+    elif data == "xm_inbox":
+        await _xmail_show_inbox(q, context, uid)
+    elif data == "xm_custom":
+        context.user_data["awaiting"] = "xmail_custom"
+        await q.edit_message_text("✏️ Apna username likh kar bhejein, masalan: <code>junaid123</code>",
+                                  parse_mode="HTML")
+    elif data.startswith("xm_mail_"):
+        try:
+            idx = int(data.rsplit("_", 1)[1])
+        except ValueError:
+            return False
+        await _xmail_show_mail(q, context, uid, idx)
+    else:
+        return False
+    return True
+
 
 def _short_name(name, n=38):
     return name if len(name) <= n else name[:n - 1] + "…"
@@ -6469,6 +6639,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = q.data
     uid = q.from_user.id
 
+    # ---------- xmail temp mail ----------
+    if data == "menu_xmail" or data.startswith("xm_"):
+        if await _xmail_callback(q, context, uid, data):
+            return
+
     # ---------- Main menu ----------
     if data == "back_menu":
         await q.edit_message_text(await show_menu_text(uid), reply_markup=menu_kb(uid))
@@ -7139,6 +7314,16 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not awaiting:
         return
 
+    if awaiting == "xmail_custom":
+        text = (update.message.text or "").strip()
+        context.user_data.pop("awaiting", None)
+        if not text:
+            return
+        addr = await asyncio.to_thread(xmail_new_address, user.id, text)
+        await update.message.reply_text(xmail_address_text(*addr), parse_mode="HTML",
+                                        reply_markup=xmail_kb())
+        return
+
     if awaiting in ("tid", "hash"):
         await _handle_buy_proof(update, context, deposit=False)
         return
@@ -7702,6 +7887,7 @@ def main():
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("menu", start))
+    app.add_handler(CommandHandler("xmail", xmail_cmd))
     app.add_handler(CommandHandler("admin", admin_panel))
     app.add_handler(CommandHandler("orders", orders_cmd))
     app.add_handler(CommandHandler("stock", stock_cmd))
