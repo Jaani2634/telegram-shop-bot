@@ -65,6 +65,11 @@ bot.zurvapay_initiate = lambda *a, **k: ("https://pay.example/x", None)
 s, out = bot.handle_web_checkout({"product_id": pid, "contact": "z@example.com"}, H)
 check("zurva checkout still works", s == 200 and out.get("checkout_url"), f"{s} {out}")
 bot.zurvapay_initiate = _orig_init
+# Ye test order pending na rakho, warna naye rule mein ye bhi same-amount
+# candidate ban kar aage ke clear-match tests ko ambiguous kar dega.
+c = bot.db()
+c.execute("UPDATE orders SET status='rejected' WHERE code=?", (out.get("order_code"),))
+c.commit(); c.close()
 
 # Payment match: auth required
 s, out = bot.handle_payment_mail_match({"amount": amt1, "tid": "T1", "method": "nayapay"}, {})
@@ -229,12 +234,10 @@ s, out = bot.handle_admin_order_action(AH, wcode1, "delete")
 check("admin order delete delivered blocked", s == 400, f"{s} {out}")
 
 
-# Separate methods: easypaisa order nayapay mail se match NAHI, easypaisa se hoga
+# Separate methods checkout par alag save hotay hain
 s, eo = bot.handle_web_checkout({"product_id": pid, "contact": "easyonly@example.com",
     "payment_method": "easypaisa", "success_base": "https://pheonixshop.store"}, H)
 check("easypaisa stored separate", eo.get("payment_method") == "easypaisa", str(eo))
-s, out = bot.handle_payment_mail_match({"amount": eo["amount_pkr"], "tid": "NP-CROSS-1", "method": "nayapay"}, H)
-check("nayapay mail no cross match easypaisa order", out.get("reason") in ("no_match", "ambiguous"), str(out))
 # Duplicate pending same buyer/items/method -> existing, naya order nahi
 s, eo2 = bot.handle_web_checkout({"product_id": pid, "contact": "easyonly@example.com",
     "payment_method": "easypaisa", "success_base": "https://pheonixshop.store"}, H)
@@ -251,6 +254,52 @@ bot.zurvapay_initiate = _orig_init
 # Zurva success redirect pheonixshop order page (root-cause regression)
 tgt = bot.zurvapay_redirect_target("success", zo1.get("order_code"))
 check("zurva redirect pheonix order page", tgt.startswith("https://pheonixshop.store/order.html?code="), tgt)
+
+# Junaid rule: payment jis bhi account mein confirm ho, method farq par
+# delivery nahi rukegi. Unique amounts taake purane pending orders asar na karein.
+def _mk_order(code, method, amount):
+    c = bot.db()
+    cur = c.execute(
+        "INSERT INTO orders(user_id,username,product_id,payment_method,amount_text,"
+        "status,created_at,code,amount_pkr,channel,web_contact) "
+        "VALUES(0,?,?,?,?,'pending',?,?,?,'web',?)",
+        (code + "@example.com", pid, method, f"Rs {amount}",
+         datetime.now().strftime("%Y-%m-%d %H:%M"), code, amount,
+         code + "@example.com"))
+    c.commit(); oid = cur.lastrowid; c.close()
+    return oid
+
+# ZurvaPay order + NayaPay payment confirm -> deliver (RS-297365 case)
+zoid = _mk_order("RS-XMETHOD1", "zurvapay", 777001)
+delivered.clear()
+s, out = bot.handle_payment_mail_match(
+    {"amount": 777001, "tid": "NP-XMETHOD-1", "method": "nayapay",
+     "sender_name": "Junaid Nazeer"}, H)
+check("zurvapay order nayapay payment delivered",
+      s == 200 and out.get("matched") and out.get("delivered")
+      and out.get("order_code") == "RS-XMETHOD1" and delivered == [zoid],
+      f"{s} {out} delivered={delivered}")
+# Duplicate TID dobara delivery nahi
+s, out = bot.handle_payment_mail_match(
+    {"amount": 777001, "tid": "NP-XMETHOD-1", "method": "nayapay"}, H)
+check("cross-method duplicate tid blocked", s == 409 and delivered == [zoid],
+      f"{s} {out}")
+# Easypaisa order + ZurvaPay confirmation -> deliver
+eoid = _mk_order("RS-XMETHOD2", "easypaisa", 777003)
+delivered.clear()
+s, out = bot.handle_payment_mail_match(
+    {"amount": 777003, "tid": "ZV-XMETHOD-1", "method": "zurvapay"}, H)
+check("easypaisa order zurvapay payment delivered",
+      s == 200 and out.get("matched") and delivered == [eoid], f"{s} {out}")
+# Ambiguous: do pending same amount, mukhtalif methods -> delivery nahi, flag
+_mk_order("RS-XAMB1", "nayapay", 777002)
+_mk_order("RS-XAMB2", "zurvapay", 777002)
+delivered.clear()
+s, out = bot.handle_payment_mail_match(
+    {"amount": 777002, "tid": "EP-XAMB-1", "method": "easypaisa"}, H)
+check("cross-method ambiguous no delivery",
+      s == 200 and out.get("reason") == "ambiguous" and not delivered,
+      f"{s} {out} delivered={delivered}")
 
 bot.fulfill_web_order = _orig_fulfill
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")

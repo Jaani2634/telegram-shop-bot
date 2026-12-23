@@ -5800,8 +5800,10 @@ def handle_payment_mail_match(data, headers=None):
 
 def _payment_mail_match_core(data):
     """Asal match logic — HTTP handler aur 30s mail watcher dono yehi
-    use karte hain. Sirf aik clear exact-amount pending manual order ho
-    to auto deliver; ambiguous/no-match par delivery nahi, sirf flag."""
+    use karte hain. Junaid rule: payment jis bhi account mein confirm ho
+    (NayaPay/Easypaisa/ZurvaPay), checkout par select method se match
+    rokna nahi. Sirf aik clear exact-amount pending web order ho to
+    auto deliver; ambiguous/no-match par delivery nahi, sirf flag."""
     data = data or {}
     try:
         amount = int(round(float(str(data.get("amount") or "").replace(",", "").strip())))
@@ -5809,10 +5811,10 @@ def _payment_mail_match_core(data):
         amount = 0
     tid = str(data.get("tid") or data.get("reference") or "").strip()[:80]
     method = str(data.get("method") or "").strip().lower()
-    if method in ("nayapay", "easypaisa"):
+    if method in ("nayapay", "easypaisa", "zurvapay"):
         method_key = method
     else:
-        return 400, {"ok": False, "error": "method ghalat hai (nayapay/easypaisa)"}
+        return 400, {"ok": False, "error": "method ghalat hai (nayapay/easypaisa/zurvapay)"}
     if amount <= 0 or not tid:
         return 400, {"ok": False, "error": "amount aur tid/reference chahiye"}
     pay_time = _parse_pay_time(data.get("payment_time") or data.get("time"))
@@ -5828,11 +5830,13 @@ def _payment_mail_match_core(data):
         return 409, {"ok": False, "error": "duplicate_tid",
                      "message": "Ye TID pehle use ho chuka hai — dobara delivery nahi hogi.",
                      "order_code": dup["order_code"] or ""}
+    # Method filter nahi: payment kisi bhi account mein aaye, aik clear
+    # exact-amount pending order deliver hoga (RS-297365 wala case:
+    # order ZurvaPay, payment NayaPay par confirm hui thi).
     rows = c.execute(
         "SELECT * FROM orders WHERE channel='web' AND status='pending' "
-        "AND payment_method IN (?, 'manual', 'manual_nayapay_easypaisa') "
         "AND amount_pkr=? ORDER BY id",
-        (method_key, amount)).fetchall()
+        (amount,)).fetchall()
     c.close()
     cands = []
     for o in rows:
@@ -5852,7 +5856,7 @@ def _payment_mail_match_core(data):
             cands = narrowed
     if not cands:
         _log_issue("", sender_name, "payment_unmatched",
-                   f"{method} Rs {amount} TID {tid}: koi pending manual order match nahi hua")
+                   f"{method} Rs {amount} TID {tid}: koi pending order match nahi hua")
         return 200, {"ok": False, "matched": False, "reason": "no_match",
                      "message": "Koi pending order match nahi hua — flag kar diya hai."}
     if len(cands) > 1:
