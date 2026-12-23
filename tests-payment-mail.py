@@ -198,6 +198,35 @@ check("watcher clear match delivered", res == f"matched:{wcode1}"
 check("watcher poll default 30", bot._payment_mail_env()["poll"] == 30)
 
 
+# Admin product edit + order delete
+c = bot.db()
+cur = c.execute("INSERT INTO web_users(email,name,password_hash,created_at,phone,is_admin) VALUES(?,?,?,?,?,1)",
+                ("admin@test.local","Admin","x",bot._now_str(),"+920000000000"))
+admin_uid = cur.lastrowid; c.commit(); c.close()
+admin_tok = bot._create_web_session(admin_uid, is_admin=1)
+AH = {"Authorization": "Bearer " + admin_tok}
+s, out = bot.handle_admin_product_create({"name":"Test Edit Product","price_pkr":100,"category":"Test","kind":"account"}, AH)
+check("admin product create", s == 201, f"{s} {out}")
+epid = out.get("id")
+s, out = bot.handle_admin_product_edit({"name":"Test Edited","price_pkr":150,"category":"NewCat","kind":"mail"}, AH, epid)
+check("admin product edit", s == 200 and out.get("name")=="Test Edited" and out.get("price_pkr")==150, f"{s} {out}")
+s, out = bot.handle_admin_product_edit({"name":"X"}, {}, epid)
+check("admin product edit no auth", s in (401,403), f"{s}")
+s, out = bot.handle_admin_stock_add({"lines":["login1|pass1","login2|pass2"]}, AH, epid)
+check("admin stock add", s == 200 and out.get("added")==2, f"{s} {out}")
+s, out = bot.handle_admin_stock_remove({"count":2}, AH, epid)
+check("admin stock clear", s == 200 and out.get("removed")==2, f"{s} {out}")
+s, out = bot.handle_admin_product_delete(AH, epid)
+check("admin product delete", s == 200, f"{s} {out}")
+# Order delete: pending delete, delivered block
+dcode, _damt = _manual_order("del@example.com")
+s, out = bot.handle_admin_order_action(AH, dcode, "delete")
+check("admin order delete pending", s == 200 and out.get("status")=="deleted", f"{s} {out}")
+c = bot.db(); c.execute("UPDATE orders SET status='delivered' WHERE code=?", (wcode1,)); c.commit(); c.close()
+s, out = bot.handle_admin_order_action(AH, wcode1, "delete")
+check("admin order delete delivered blocked", s == 400, f"{s} {out}")
+
+
 bot.fulfill_web_order = _orig_fulfill
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 sys.exit(1 if FAIL else 0)

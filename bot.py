@@ -957,7 +957,7 @@ def start_health_server():
                         status, out = handle_payment_mail_match(data, self.headers)
                     elif self.path.startswith("/api/admin/order/"):
                         _pp = urlparse(self.path).path.strip("/").split("/")
-                        if len(_pp) == 5 and _pp[4] in ("approve", "reject"):
+                        if len(_pp) == 5 and _pp[4] in ("approve", "reject", "delete"):
                             status, out = handle_admin_order_action(self.headers, _pp[3], _pp[4])
                         else:
                             status, out = 404, {"ok": False, "error": "not found"}
@@ -1024,6 +1024,8 @@ def start_health_server():
                             status, out = handle_admin_product_price(data, self.headers, _pp[3])
                         elif len(_pp) == 5 and _pp[4] == "toggle":
                             status, out = handle_admin_product_toggle(self.headers, _pp[3])
+                        elif len(_pp) == 5 and _pp[4] == "edit":
+                            status, out = handle_admin_product_edit(data, self.headers, _pp[3])
                         elif len(_pp) == 5 and _pp[4] == "details":
                             status, out = handle_admin_product_details(data, self.headers, _pp[3])
                         elif len(_pp) == 6 and _pp[4] == "stock" and _pp[5] == "add":
@@ -5096,6 +5098,29 @@ def handle_admin_product_delete(headers=None, pid=0):
     c.commit(); c.close()
     return 200, {"ok": True, "deleted": True}
 
+def handle_admin_product_edit(data, headers=None, pid=0):
+    """POST /api/admin/products/:id/edit {name?,price_pkr?,category?,kind?}"""
+    u, err = _admin_session_user(headers or {})
+    if err:
+        return err
+    data = data or {}
+    c = db(); p = _admin_product_row(c, pid)
+    if not p:
+        c.close(); return 404, {"ok": False, "error": "product nahi mila"}
+    name = str(data.get("name") or p["name"]).strip()
+    category = str(data.get("category") or p["category"] or "").strip()
+    kind = str(data.get("kind") or p["kind"] or "").strip().lower()
+    price = _as_int(data.get("price_pkr")) if data.get("price_pkr") is not None else p["price_pkr"]
+    if not name or len(name) > 120 or not category or len(category) > 60 or kind not in ("mail","account") or price is None or price <= 0:
+        c.close(); return 400, {"ok": False, "error": "product_invalid"}
+    dup = c.execute("SELECT id FROM products WHERE LOWER(name)=LOWER(?) AND id<>?", (name, p["id"])).fetchone()
+    if dup:
+        c.close(); return 400, {"ok": False, "error": "product_exists"}
+    c.execute("UPDATE products SET name=?,price_pkr=?,price_usdt=?,category=?,kind=?,admin_edited=1 WHERE id=?",
+              (name, price, _price_usdt(price), category, kind, p["id"]))
+    c.commit(); c.close()
+    return 200, {"ok": True, "id": p["id"], "name": name, "price_pkr": price, "category": category, "kind": kind}
+
 def handle_admin_product_details(data, headers=None, pid=0):
     """POST /api/admin/products/:id/details {description?, terms?} —
     dono optional strings (<=2000 chars). Sirf di hui fields update hoti
@@ -6045,6 +6070,15 @@ def handle_admin_order_action(headers=None, code="", action=""):
     c = db(); o = c.execute("SELECT * FROM orders WHERE code=?", (code,)).fetchone(); c.close()
     if not o:
         return 404, {"ok": False, "error": "order nahi mila"}
+    if action == "delete":
+        if o["status"] == "delivered":
+            return 400, {"ok": False, "error": "delivered order delete nahi hota"}
+        c = db()
+        cur = c.execute("DELETE FROM orders WHERE id=? AND status<>'delivered'", (o["id"],))
+        c.commit(); c.close()
+        if cur.rowcount != 1:
+            return 400, {"ok": False, "error": "order delete nahi hua"}
+        return 200, {"ok": True, "order_code": code, "status": "deleted"}
     if action == "reject":
         c = db()
         cur = c.execute("UPDATE orders SET status='rejected' WHERE id=? AND status='pending'",
