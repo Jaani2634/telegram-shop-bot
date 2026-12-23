@@ -123,3 +123,21 @@ Note: JazzCash/Easypaisa ka Pakistan me koi official public auto-verify API nahi
 - `requirements.txt` — python-telegram-bot, requests, dotenv
 - `.env.example` — config template
 - `shop.db` — auto ban jayegi (products, accounts, orders)
+
+## Payment mail watcher (30 second, NayaPay / Easypaisa)
+
+Bot har 30 second Gmail IMAP check karta hai. NayaPay/Easypaisa ki asal
+payment received mail aate hi amount match karke pending manual order
+auto deliver ho jata hai. Ambiguous ya match na ho to delivery nahi hoti.
+
+Botkeep Environment mein ye lagao (values kabhi chat mein mat bhejo):
+- `PAYMENT_MAIL_IMAP_USER` = jk9830527@gmail.com
+- `PAYMENT_MAIL_IMAP_PASS` = Gmail App Password
+- `PAYMENT_MAIL_IMAP_HOST` = imap.gmail.com (default)
+- `PAYMENT_MAIL_IMAP_FOLDER` = INBOX (default)
+- `PAYMENT_MAIL_POLL_SECONDS` = 30 (default)
+
+Gmail App Password steps: Google Account > Security > 2-Step Verification
+ON karo, phir App passwords mein Mail ke liye password banao. Asal Gmail
+password yahan nahi chalega. Env set na hon to watcher off rehta hai aur
+bot normal chalta hai.

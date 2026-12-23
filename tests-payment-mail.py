@@ -127,6 +127,77 @@ s, out = bot.handle_payment_mail_match(
     {"amount": amt1, "tid": "TID-OLD-1", "method": "nayapay"}, H)
 check("old order outside window no match", out.get("reason") == "no_match", f"{s} {out}")
 
+# ---------- 30s watcher parser + process (sample mails, asal nahi) ----------
+def _raw_mail(frm, subj, body, mid):
+    return (f"From: {frm}\r\nSubject: {subj}\r\nMessage-ID: <{mid}>\r\n"
+            f"Date: Wed, 23 Dec 2026 14:30:00 +0500\r\n"
+            f"Content-Type: text/plain; charset=utf-8\r\n\r\n{body}").encode()
+
+p = bot.parse_payment_mail(
+    "NayaPay <service@nayapay.com>", "Money received",
+    "You have received PKR 366 from: Ahmed Khan 03001234567. "
+    "Transaction ID: NP123456789", "Wed, 23 Dec 2026 14:30:00 +0500")
+check("parser nayapay received", p["kind"] == "payment" and p["method"] == "nayapay"
+      and p["amount"] == 366 and p["tid"] == "NP123456789"
+      and "Ahmed" in p["sender_name"], str(p))
+
+p = bot.parse_payment_mail(
+    "Easypaisa <alerts@easypaisa.com.pk>", "Amount credited",
+    "Rs. 500 has been credited to your Easypaisa account. "
+    "Sender: Ali Raza 03451234567. TID: EP987654321", "")
+check("parser easypaisa received", p["kind"] == "payment" and p["method"] == "easypaisa"
+      and p["amount"] == 500 and p["tid"] == "EP987654321", str(p))
+
+p = bot.parse_payment_mail(
+    "NayaPay <service@nayapay.com>", "Your OTP for email verification",
+    "Your One Time PIN is 123456. You received this request.", "")
+check("parser otp ignore", p["kind"] == "ignore", str(p))
+
+p = bot.parse_payment_mail(
+    "NayaPay <service@nayapay.com>", "Money received",
+    "You have received money in your wallet.", "")
+check("parser unparseable no amount/tid", p["kind"] == "unparseable", str(p))
+
+# Ambiguous watcher mail: 2 pending same amount -> delivery nahi
+def _manual_order(contact):
+    _s, _o = bot.handle_web_checkout(
+        {"product_id": pid, "contact": contact,
+         "payment_method": "manual_nayapay_easypaisa",
+         "success_base": "https://pheonixshop.store"}, H)
+    return _o["order_code"], _o["amount_pkr"]
+
+wcode1, wamt = _manual_order("watch1@example.com")
+wcode2, _ = _manual_order("watch2@example.com")
+before = len(delivered)
+amb_raw = _raw_mail("NayaPay <service@nayapay.com>", "Money received",
+    f"You have received PKR {wamt} from: Buyer One 03009998887. "
+    "Transaction ID: NP-AMB-77", "amb1@test")
+res = bot.process_payment_mail(amb_raw)
+check("watcher ambiguous no deliver", res == "ambiguous" and len(delivered) == before, res)
+res = bot.process_payment_mail(amb_raw)
+check("watcher duplicate message skip", res == "duplicate" and len(delivered) == before, res)
+
+# OTP mail process ignore, delivery nahi
+res = bot.process_payment_mail(_raw_mail(
+    "NayaPay <service@nayapay.com>", "Your OTP",
+    "Your One Time PIN is 654321", "otp1@test"))
+check("watcher otp ignore", res == "ignore" and len(delivered) == before, res)
+
+# Ek reject karke clear watcher match -> auto deliver
+c = bot.db()
+c.execute("UPDATE orders SET status='rejected' WHERE code=?", (wcode2,))
+c.commit(); c.close()
+res = bot.process_payment_mail(_raw_mail(
+    "Easypaisa <alerts@easypaisa.com.pk>", "Amount credited",
+    f"Rs. {wamt} has been credited to your Easypaisa account. "
+    "Sender: Buyer One 03009998887. TID: EP-OK-77", "ok1@test"))
+check("watcher clear match delivered", res == f"matched:{wcode1}"
+      and len(delivered) == before + 1, res)
+
+# Watcher env default 30s, off jab user/pass na hon
+check("watcher poll default 30", bot._payment_mail_env()["poll"] == 30)
+
+
 bot.fulfill_web_order = _orig_fulfill
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 sys.exit(1 if FAIL else 0)

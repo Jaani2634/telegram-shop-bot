@@ -30,6 +30,10 @@ import secrets
 import time
 import sqlite3
 import smtplib
+import imaplib
+import email as _email_lib
+from email import policy as _email_policy
+from email.utils import parsedate_to_datetime
 import logging
 import requests
 import threading
@@ -440,6 +444,11 @@ def init_db():
         status TEXT DEFAULT 'matched',
         created_at TEXT NOT NULL,
         UNIQUE(method, tid)
+    );
+    CREATE TABLE IF NOT EXISTS payment_mail_seen(
+        message_id TEXT PRIMARY KEY,
+        result TEXT DEFAULT '',
+        processed_at TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS stock_events(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -5706,6 +5715,13 @@ def handle_payment_mail_match(data, headers=None):
         _u, _err = _admin_session_user(headers or {})
         if _err:
             return 401, {"ok": False, "error": "unauthorized"}
+    return _payment_mail_match_core(data)
+
+
+def _payment_mail_match_core(data):
+    """Asal match logic — HTTP handler aur 30s mail watcher dono yehi
+    use karte hain. Sirf aik clear exact-amount pending manual order ho
+    to auto deliver; ambiguous/no-match par delivery nahi, sirf flag."""
     data = data or {}
     try:
         amount = int(round(float(str(data.get("amount") or "").replace(",", "").strip())))
@@ -5794,6 +5810,228 @@ def handle_payment_mail_match(data, headers=None):
              method, amount, tid, o["code"], ok)
     return 200, {"ok": True, "matched": True, "order_code": o["code"] or "",
                  "delivered": bool(ok), "message": msg}
+
+
+# ---------- 30 second payment mail watcher (NayaPay / Easypaisa) ----------
+# Env (Botkeep Environment mein lagao, values kabhi chat/log mein nahi):
+#   PAYMENT_MAIL_IMAP_USER = jk9830527@gmail.com (NayaPay wali Gmail)
+#   PAYMENT_MAIL_IMAP_PASS = Gmail App Password (16 chars)
+#   PAYMENT_MAIL_IMAP_HOST = imap.gmail.com (default)
+#   PAYMENT_MAIL_IMAP_FOLDER = INBOX (default)
+#   PAYMENT_MAIL_POLL_SECONDS = 30 (default)
+# Gmail App Password steps: Google Account > Security > 2-Step Verification
+# ON karo, phir App passwords mein "Mail" ke liye password banao aur wo
+# PAYMENT_MAIL_IMAP_PASS mein lagao. Asal Gmail password yahan nahi chalega.
+# Env set na hon to watcher off rehta hai, bot normal chalta hai.
+_PAY_IGNORE_RE = re.compile(
+    r"\b(otp|one[ -]?time pin|verification code|verify your|sign ?up|"
+    r"wallet is being processed|welcome|promotion|offer|discount)\b", re.I)
+_PAY_RECEIVED_RE = re.compile(
+    r"(received|credited|credit(ed)? to your|paisa aa|amount added|"
+    r"deposit(ed)? (in|to) your|money received)", re.I)
+
+
+def _pay_mail_amount(text):
+    for pat in (r"(?:PKR|Rs\.?)\s*([\d,]+(?:\.\d{1,2})?)",
+                r"([\d,]+(?:\.\d{1,2})?)\s*(?:PKR|rupees)"):
+        m = re.search(pat, text or "", re.I)
+        if m:
+            try:
+                v = int(round(float(m.group(1).replace(",", ""))))
+                if v > 0:
+                    return v
+            except Exception:
+                pass
+    return 0
+
+
+def parse_payment_mail(from_addr, subject, body, date_raw=""):
+    """Payment mail parse karo. Returns dict:
+    {kind: 'payment'|'ignore'|'unparseable', method, amount, tid,
+     sender_name, sender_number, payment_time}"""
+    frm = (from_addr or "").lower()
+    if "nayapay.com" in frm:
+        method = "nayapay"
+    elif "easypaisa" in frm or "telenorbank" in frm:
+        method = "easypaisa"
+    else:
+        return {"kind": "ignore"}
+    text = f"{subject or ''}\n{body or ''}"
+    if _PAY_IGNORE_RE.search(text):
+        return {"kind": "ignore", "method": method}
+    if not _PAY_RECEIVED_RE.search(text):
+        return {"kind": "ignore", "method": method}
+    amount = _pay_mail_amount(text)
+    tid = ""
+    m = re.search(r"(?:transaction\s*(?:id|no\.?|number)|tid|trx\s*id|"
+                  r"reference\s*(?:id|no\.?|number)?)\s*[:#]?\s*([A-Za-z0-9\-]{4,40})",
+                  text, re.I)
+    if m:
+        tid = m.group(1).strip(".,")
+    sender_name = ""
+    m = re.search(r"(?:from|sender|sent by)\s*[:\-]\s*([A-Za-z][A-Za-z .']{1,60})",
+                  text, re.I)
+    if m:
+        sender_name = m.group(1).strip()
+    sender_number = ""
+    m = re.search(r"(?:\+?92|0)3\d{2}[\s\-]?\d{7}", text)
+    if m:
+        sender_number = re.sub(r"\D", "", m.group(0))
+    pay_time = ""
+    try:
+        dt = parsedate_to_datetime(date_raw) if date_raw else None
+        if dt is not None:
+            if dt.tzinfo is not None:
+                dt = dt.astimezone().replace(tzinfo=None)
+            pay_time = dt.strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        pay_time = ""
+    if not amount or not tid:
+        return {"kind": "unparseable", "method": method,
+                "amount": amount, "tid": tid}
+    return {"kind": "payment", "method": method, "amount": amount,
+            "tid": tid, "sender_name": sender_name,
+            "sender_number": sender_number, "payment_time": pay_time}
+
+
+def _mail_body_text(msg):
+    try:
+        if msg.is_multipart():
+            parts = []
+            for part in msg.walk():
+                if part.get_content_type() == "text/plain":
+                    try:
+                        parts.append(part.get_content())
+                    except Exception:
+                        pass
+            if parts:
+                return "\n".join(parts)
+            for part in msg.walk():
+                if part.get_content_type() == "text/html":
+                    try:
+                        return re.sub(r"<[^>]+>", " ", part.get_content())
+                    except Exception:
+                        pass
+            return ""
+        return msg.get_content()
+    except Exception:
+        return ""
+
+
+def process_payment_mail(raw_bytes):
+    """Ek mail process karo: dedup -> parse -> core match -> deliver.
+    Returns result string. Kabhi exception bahar nahi phenkta."""
+    try:
+        msg = _email_lib.message_from_bytes(raw_bytes,
+                                            policy=_email_policy.default)
+    except Exception:
+        return "unparseable"
+    mid = str(msg.get("Message-ID") or "").strip()
+    if not mid:
+        mid = "sha256:" + hashlib.sha256(raw_bytes).hexdigest()
+    c = db()
+    seen = c.execute("SELECT message_id FROM payment_mail_seen "
+                     "WHERE message_id=?", (mid,)).fetchone()
+    c.close()
+    if seen:
+        return "duplicate"
+    parsed = parse_payment_mail(str(msg.get("From") or ""),
+                                str(msg.get("Subject") or ""),
+                                _mail_body_text(msg),
+                                str(msg.get("Date") or ""))
+    kind = parsed.get("kind")
+    if kind == "ignore":
+        result = "ignore"
+    elif kind == "unparseable":
+        _log_issue("", "", "payment_mail_unparseable",
+                   f"{parsed.get('method')} payment mail parse nahi hui "
+                   f"(amount={parsed.get('amount')} tid={parsed.get('tid')}) "
+                   "— delivery nahi hui")
+        result = "unparseable"
+    else:
+        _status, out = _payment_mail_match_core(parsed)
+        if out.get("matched"):
+            result = "matched:" + str(out.get("order_code") or "")
+        else:
+            result = str(out.get("reason") or out.get("error") or "no_match")
+    c = db()
+    try:
+        c.execute("INSERT OR IGNORE INTO payment_mail_seen"
+                  "(message_id,result,processed_at) VALUES(?,?,?)",
+                  (mid, result, _now_str()))
+        c.commit()
+    finally:
+        c.close()
+    if result.startswith("matched"):
+        log.info("Payment mail watcher: %s", result)
+    return result
+
+
+def _payment_mail_env():
+    return {
+        "host": os.getenv("PAYMENT_MAIL_IMAP_HOST", "imap.gmail.com").strip()
+                or "imap.gmail.com",
+        "user": os.getenv("PAYMENT_MAIL_IMAP_USER", "").strip(),
+        "pass": os.getenv("PAYMENT_MAIL_IMAP_PASS", ""),
+        "folder": os.getenv("PAYMENT_MAIL_IMAP_FOLDER", "INBOX").strip()
+                  or "INBOX",
+        "poll": max(10, int(os.getenv("PAYMENT_MAIL_POLL_SECONDS", "30")
+                            or 30)),
+    }
+
+
+def _payment_mail_poll_once(env):
+    """IMAP se unseen recent mails la kar process karo. Returns count."""
+    since = (datetime.now() - timedelta(days=2)).strftime("%d-%b-%Y")
+    conn = imaplib.IMAP4_SSL(env["host"], timeout=30)
+    try:
+        conn.login(env["user"], env["pass"])
+        conn.select(env["folder"])
+        _typ, data = conn.search(None, "UNSEEN", "SINCE", since)
+        ids = (data[0] or b"").split() if data else []
+        for mid in ids[-50:]:
+            _typ, fetched = conn.fetch(mid, "(RFC822)")
+            raw = None
+            for item in fetched or []:
+                if isinstance(item, tuple) and len(item) > 1:
+                    raw = item[1]
+                    break
+            if raw:
+                process_payment_mail(raw)
+            # Ambiguous/unparseable bhi seen: dobara spam nahi, DB dedup bhi hai.
+            conn.store(mid, "+FLAGS", "\\Seen")
+        return len(ids)
+    finally:
+        try:
+            conn.logout()
+        except Exception:
+            pass
+
+
+def _payment_mail_watcher_loop():
+    env = _payment_mail_env()
+    if not env["user"] or not env["pass"]:
+        log.info("Payment mail watcher off hai (PAYMENT_MAIL_IMAP_USER/PASS "
+                 "set nahi) — bot normal chal raha hai")
+        return
+    log.info("Payment mail watcher started (har %ss, %s)",
+             env["poll"], env["folder"])
+    backoff = env["poll"]
+    while True:
+        try:
+            _payment_mail_poll_once(env)
+            backoff = env["poll"]
+            time.sleep(env["poll"])
+        except Exception as e:
+            log.warning("Payment mail watcher error (%s) — %ss baad retry",
+                        type(e).__name__, backoff)
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 300)
+
+
+def start_payment_mail_watcher():
+    threading.Thread(target=_payment_mail_watcher_loop, daemon=True).start()
+
 
 
 def handle_admin_order_action(headers=None, code="", action=""):
@@ -7352,6 +7590,7 @@ def main():
     app = Application.builder().token(BOT_TOKEN).build()
     PTB_APP = app  # IPN HTTP thread ko bot chahiye hota hai (delivery msgs ke liye)
     start_outbox_poller()  # WhatsApp bot ki taraf se Telegram admin notify + WA delivery queue
+    start_payment_mail_watcher()  # 30s NayaPay/Easypaisa mail -> auto delivery
 
     add_prod = ConversationHandler(
         entry_points=[CommandHandler("addproduct", addproduct_start)],
