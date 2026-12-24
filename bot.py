@@ -57,6 +57,11 @@ from telegram.ext import (
 
 load_dotenv()
 
+try:
+    import downloader as _dl
+except Exception:  # downloader na mile to bhi shop bot chalta rahe
+    _dl = None
+
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)
 DB_PATH = os.getenv("DB_PATH", "shop.db")
@@ -920,6 +925,47 @@ def start_health_server():
                 self.end_headers()
                 self.wfile.write(body)
                 return
+            if self.path.startswith("/api/download/file/"):
+                # Website downloader file stream (token detect se mila tha)
+                import shutil as _sh
+                token = urlparse(self.path).path[len("/api/download/file/"):].strip("/")
+                try:
+                    status, payload, fname, tmpdir = handle_download_file(token)
+                except Exception as e:
+                    log.exception("Download file handler crashed")
+                    status, payload, fname, tmpdir = 500, {"ok": False, "error": f"handler error: {e}"}, "", ""
+                if status != 200:
+                    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                try:
+                    size = os.path.getsize(payload)
+                    ext = os.path.splitext(fname)[1].lower()
+                    ctype = {".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime",
+                             ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".jpg": "image/jpeg",
+                             ".jpeg": "image/jpeg", ".png": "image/png", ".gif": "image/gif",
+                             ".webp": "image/webp"}.get(ext, "application/octet-stream")
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(size))
+                    self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                    self.end_headers()
+                    with open(payload, "rb") as fh:
+                        while True:
+                            chunk = fh.read(1024 * 256)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                finally:
+                    if tmpdir:
+                        _sh.rmtree(tmpdir, ignore_errors=True)
+                return
             if self.path.startswith("/zurvapay/success") or self.path.startswith("/zurvapay/cancel"):
                 # Zurvapay ke baad customer yahan aata hai (approved domain) —
                 # site ke order page pe 302 redirect (code + token DB se).
@@ -962,7 +1008,7 @@ def start_health_server():
                 self.end_headers()
                 self.wfile.write(msg.encode("utf-8", "ignore"))
                 return
-            if self.path.startswith("/api/web-checkout") or self.path.startswith("/api/ahm7-retry") or self.path.startswith("/api/review") or self.path.startswith("/api/auth/signup") or self.path.startswith("/api/auth/login") or self.path.startswith("/api/auth/logout") or self.path.startswith("/api/auth/delete") or self.path.startswith("/api/auth/verify-email/send") or self.path.startswith("/api/auth/verify-email/confirm") or self.path.startswith("/api/admin/otp/send") or self.path.startswith("/api/admin/otp/verify") or self.path.startswith("/api/track/visit") or self.path.startswith("/api/admin/issues/") or self.path.startswith("/api/coupon/validate") or self.path.startswith("/api/admin/coupons") or self.path.startswith("/api/admin/products") or self.path.startswith("/api/payment-mail/match") or self.path.startswith("/api/admin/order/"):
+            if self.path.startswith("/api/web-checkout") or self.path.startswith("/api/ahm7-retry") or self.path.startswith("/api/review") or self.path.startswith("/api/auth/signup") or self.path.startswith("/api/auth/login") or self.path.startswith("/api/auth/logout") or self.path.startswith("/api/auth/delete") or self.path.startswith("/api/auth/verify-email/send") or self.path.startswith("/api/auth/verify-email/confirm") or self.path.startswith("/api/admin/otp/send") or self.path.startswith("/api/admin/otp/verify") or self.path.startswith("/api/track/visit") or self.path.startswith("/api/admin/issues/") or self.path.startswith("/api/coupon/validate") or self.path.startswith("/api/admin/coupons") or self.path.startswith("/api/admin/products") or self.path.startswith("/api/payment-mail/match") or self.path.startswith("/api/admin/order/") or self.path.startswith("/api/download/detect"):
                 # Site checkout / review (Cloudflare Worker se) — JSON in, JSON out.
                 try:
                     length = int(self.headers.get("Content-Length") or 0)
@@ -976,7 +1022,12 @@ def start_health_server():
                 except Exception:
                     data = {}
                 try:
-                    if self.path.startswith("/api/payment-mail/match"):
+                    if self.path.startswith("/api/download/detect"):
+                        ip = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip() if _web_auth(self.headers) else ""
+                        if not ip:
+                            ip = self.client_address[0] if self.client_address else ""
+                        status, out = handle_download_detect(data, self.headers, ip)
+                    elif self.path.startswith("/api/payment-mail/match"):
                         status, out = handle_payment_mail_match(data, self.headers)
                     elif self.path.startswith("/api/admin/order/"):
                         _pp = urlparse(self.path).path.strip("/").split("/")
@@ -2172,7 +2223,8 @@ def menu_kb(uid=None):
          InlineKeyboardButton("💱 Change Payment Method", callback_data="curr_toggle")],
         [InlineKeyboardButton("❓ Help", callback_data="menu_help"),
          InlineKeyboardButton("💬 Support", callback_data="menu_support")],
-        [InlineKeyboardButton("📧 xmail Temp Mail", callback_data="menu_xmail")],
+        [InlineKeyboardButton("📧 xmail Temp Mail", callback_data="menu_xmail"),
+         InlineKeyboardButton("⬇️ Media Downloader", callback_data="menu_download")],
         [InlineKeyboardButton(t(uid or 0, "menu_lang_btn"), callback_data="lang_menu")],
     ])
 
@@ -2599,6 +2651,195 @@ async def _xmail_callback(q, context, uid, data):
     else:
         return False
     return True
+
+
+# ---------- Media downloader (Telegram + website) ----------
+_DL_JOBS = {}        # token -> (uid, detect_result, expiry_ts)
+_DL_WEB_TOKENS = {}  # token -> (url, option, expiry_ts)
+_DL_BUSY = set()     # uid jin ka download chal raha hai
+_DL_LAST = {}        # uid/ip -> last detect ts (rate limit)
+_DL_TG_LIMIT = 49 * 1024 * 1024
+
+_DL_PROMPT = ("⬇️ <b>Media Downloader</b>\n\n"
+              "Kisi bhi public post/video/image ka link bhejein — YouTube, TikTok, "
+              "Instagram, Facebook, X ya koi bhi website.\n"
+              "Main detect karke bataunga image hai ya video, phir quality chun kar "
+              "download kar dunga. Sirf public links, private/DRM nahi.")
+
+def _dl_cleanup_jobs():
+    now = time.time()
+    for store in (_DL_JOBS, _DL_WEB_TOKENS):
+        for k in [k for k, v in store.items() if v[-1] < now]:
+            store.pop(k, None)
+
+def _dl_type_text(result):
+    return {"video": "🎬 Video mila hai", "image": "🖼 Image mili hai",
+            "audio": "🎵 Audio mila hai", "both": "🎬🖼 Video aur images mile hain",
+            "media": "📦 Media mila hai"}.get(result.get("type"), "📦 Media mila hai")
+
+async def _dl_detect_and_show(message, context, uid, url):
+    if _dl is None:
+        await message.reply_text("⚠️ Downloader abhi available nahi, thori dair baad try karein.")
+        return
+    now = time.time()
+    if now - _DL_LAST.get(uid, 0) < 5:
+        await message.reply_text("⏳ Thora ruk kar dobara link bhejein.")
+        return
+    _DL_LAST[uid] = now
+    status = await message.reply_text("🔍 Link check kar raha hoon…")
+    try:
+        result = await asyncio.to_thread(_dl.detect, url)
+    except Exception as e:
+        msg = str(e) if isinstance(e, _dl.DownloadError) else \
+            "Link se media nahi mila. Check karein link public hai aur sahi copy hua hai."
+        await status.edit_text(f"⚠️ {msg}")
+        return
+    _dl_cleanup_jobs()
+    token = secrets.token_urlsafe(6)
+    _DL_JOBS[token] = (uid, result, time.time() + 1800)
+    rows = []
+    for i, opt in enumerate(result["options"][:10]):
+        label = opt["label"] + (f" · {opt['size_text']}" if opt.get("size_text") else "")
+        rows.append([InlineKeyboardButton(label, callback_data=f"dl_{token}_{i}")])
+    rows.append([InlineKeyboardButton("⬅ Menu", callback_data="back_menu")])
+    dur = result.get("duration") or 0
+    dur_text = f"\n⏱ {dur // 60}:{dur % 60:02d}" if dur else ""
+    await status.edit_text(
+        f"{_dl_type_text(result)}\n<b>{_html.escape(result.get('title') or 'Media')}</b>{dur_text}\n\n"
+        "Download ke liye quality chunein 👇",
+        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(rows))
+
+async def download_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    url = _dl.extract_url(" ".join(context.args or [])) if _dl else ""
+    if not url:
+        context.user_data["awaiting"] = "download_link"
+        await update.message.reply_text(_DL_PROMPT, parse_mode="HTML")
+        return
+    await _dl_detect_and_show(update.message, context, update.effective_user.id, url)
+
+async def _dl_callback(q, context, uid, data):
+    if data == "menu_download":
+        context.user_data["awaiting"] = "download_link"
+        await q.edit_message_text(_DL_PROMPT, parse_mode="HTML")
+        return True
+    if not data.startswith("dl_"):
+        return False
+    parts = data.split("_")
+    if len(parts) != 3:
+        return True
+    token, idx = parts[1], parts[2]
+    job = _DL_JOBS.get(token)
+    if not job or job[0] != uid or job[2] < time.time():
+        await q.edit_message_text("Ye download purana ho gaya hai. Link dobara bhejein, "
+                                  "ya /download likhein.")
+        return True
+    result = job[1]
+    try:
+        option = result["options"][int(idx)]
+    except Exception:
+        return True
+    if uid in _DL_BUSY:
+        await q.answer("Aik download pehle se chal raha hai, us ke mukammal honay ka intezar karein.",
+                       show_alert=True)
+        return True
+    _DL_BUSY.add(uid)
+    import shutil
+    import tempfile
+    tmpdir = tempfile.mkdtemp(prefix="dl_")
+    try:
+        await q.edit_message_text(f"⬇️ {option['label']} download ho raha hai… "
+                                  "bari file ho to kuch minute lag sakte hain.")
+        path = await asyncio.to_thread(_dl.download_file, result["url"], option, tmpdir)
+        size = os.path.getsize(path)
+        if size > _DL_TG_LIMIT:
+            direct = option.get("direct_url") or ""
+            text = (f"📦 File {size / 1048576:.0f} MB hai, Telegram bot ki 50 MB limit se bari hai.\n"
+                    "Chhoti quality chun kar dobara try karein, ya website se download karein:\n"
+                    "https://pheonixshop.store/download")
+            if direct:
+                text += f"\n\nDirect link:\n{direct}"
+            await q.edit_message_text(text)
+            return True
+        caption = (result.get("title") or "Media")[:900]
+        chat_id = q.message.chat_id
+        with open(path, "rb") as fh:
+            if option["kind"] == "image":
+                await context.bot.send_photo(chat_id, fh, caption=caption)
+            elif option["kind"] == "video":
+                await context.bot.send_video(chat_id, fh, caption=caption,
+                                             supports_streaming=True)
+            elif option["kind"] == "audio":
+                await context.bot.send_audio(chat_id, fh, caption=caption,
+                                             title=caption[:60])
+            else:
+                await context.bot.send_document(chat_id, fh, caption=caption)
+        await q.edit_message_text("✅ Download mukammal, file upar bhej di hai.\n"
+                                  "Aur link ho to bhej dein, ya /download likhein.")
+    except Exception as e:
+        msg = str(e) if _dl and isinstance(e, _dl.DownloadError) else \
+            "Download nahi ho saka. Dobara try karein ya chhoti quality chunein."
+        try:
+            await q.edit_message_text(f"⚠️ {msg}")
+        except Exception:
+            pass
+    finally:
+        _DL_BUSY.discard(uid)
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    return True
+
+def handle_download_detect(data, headers, ip):
+    """Website /download page ke liye: POST /api/download/detect (Worker se)."""
+    if WEB_API_SECRET and not _web_auth(headers):
+        return 401, {"ok": False, "error": "unauthorized"}
+    if _dl is None:
+        return 503, {"ok": False, "error": "Downloader abhi available nahi, thori dair baad try karein."}
+    now = time.time()
+    hits = [t for t in _DL_LAST.get(f"web:{ip}", []) if now - t < 3600]
+    if len(hits) >= 30:
+        return 429, {"ok": False, "error": "Bohat zyada requests ho gayi hain, aik ghantay baad try karein."}
+    hits.append(now)
+    _DL_LAST[f"web:{ip}"] = hits
+    url = str((data or {}).get("url") or "").strip()
+    if not url:
+        return 400, {"ok": False, "error": "Pehle link paste karein."}
+    try:
+        result = _dl.detect(url)
+    except Exception as e:
+        msg = str(e) if isinstance(e, _dl.DownloadError) else \
+            "Link se media nahi mila. Check karein link public hai aur sahi copy hua hai."
+        return 422, {"ok": False, "error": msg}
+    _dl_cleanup_jobs()
+    options = []
+    for opt in result["options"][:10]:
+        token = secrets.token_urlsafe(12)
+        _DL_WEB_TOKENS[token] = (result["url"], opt, time.time() + 1800)
+        options.append({"kind": opt["kind"], "label": opt["label"],
+                        "size_text": opt.get("size_text") or "",
+                        "file_url": f"/api/download/file/{token}",
+                        "direct_url": opt.get("direct_url") or ""})
+    return 200, {"ok": True, "type": result["type"], "title": result.get("title") or "Media",
+                 "thumbnail": result.get("thumbnail") or "",
+                 "duration": result.get("duration") or 0, "options": options}
+
+def handle_download_file(token):
+    """GET /api/download/file/<token> — (status, path, filename, tmpdir) ya error dict."""
+    hit = _DL_WEB_TOKENS.get(token or "")
+    if not hit or hit[2] < time.time():
+        return 404, {"ok": False, "error": "Ye download link purana ho gaya hai, dobara detect karein."}, "", ""
+    url, option, _exp = hit
+    if (option.get("size") or 0) > 300 * 1024 * 1024:
+        return 413, {"ok": False, "error": "File 300 MB se bari hai, chhoti quality chunein."}, "", ""
+    import tempfile
+    tmpdir = tempfile.mkdtemp(prefix="dlweb_")
+    try:
+        path = _dl.download_file(url, option, tmpdir)
+    except Exception as e:
+        import shutil
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        msg = str(e) if _dl and isinstance(e, _dl.DownloadError) else \
+            "Download nahi ho saka, dobara try karein ya chhoti quality chunein."
+        return 422, {"ok": False, "error": msg}, "", ""
+    return 200, path, os.path.basename(path), tmpdir
 
 
 def _short_name(name, n=38):
@@ -6918,6 +7159,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = q.data
     uid = q.from_user.id
 
+    # ---------- Media downloader ----------
+    if data == "menu_download" or data.startswith("dl_"):
+        if await _dl_callback(q, context, uid, data):
+            return
+
     # ---------- xmail temp mail ----------
     if data == "menu_xmail" or data.startswith("xm_"):
         if await _xmail_callback(q, context, uid, data):
@@ -7590,7 +7836,21 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     is se pehle register hain, is liye un ke states yahan nahi aate."""
     awaiting = context.user_data.get("awaiting")
     user = update.effective_user
+    if awaiting == "download_link":
+        context.user_data.pop("awaiting", None)
+        url = _dl.extract_url(update.message.text or "") if _dl else ""
+        if not url:
+            await update.message.reply_text("⚠️ Link nahi mila. Poora link bhejein, "
+                                            "maslan https://… se shuru ho.")
+            return
+        await _dl_detect_and_show(update.message, context, user.id, url)
+        return
     if not awaiting:
+        # Seedha link bheja jaye to downloader detect kar de
+        text = (update.message.text or "").strip()
+        url = _dl.extract_url(text) if _dl else ""
+        if url and len(text) - len(url) < 30:
+            await _dl_detect_and_show(update.message, context, user.id, url)
         return
 
     if awaiting == "xmail_custom":
@@ -8168,6 +8428,8 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("menu", start))
     app.add_handler(CommandHandler("xmail", xmail_cmd))
+    app.add_handler(CommandHandler("download", download_cmd))
+    app.add_handler(CommandHandler("dl", download_cmd))
     app.add_handler(CommandHandler("admin", admin_panel))
     app.add_handler(CommandHandler("orders", orders_cmd))
     app.add_handler(CommandHandler("stock", stock_cmd))

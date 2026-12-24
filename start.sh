@@ -49,6 +49,42 @@ if [ ! -d "wa-bot/node_modules" ]; then
     (cd wa-bot && npm install --omit=dev --no-audit --no-fund)
 fi
 
+# --- Media downloader deps: yt-dlp + ffmpeg (video/audio merge, MP3) ---
+# Botkeep git pull pe requirements dobara install kare ya na kare, yahan
+# check karke sirf missing ho to install karo (har restart pe nahi).
+if ! python3 -c "import yt_dlp" >/dev/null 2>&1; then
+    echo "yt-dlp install kar raha hun (media downloader)..."
+    python3 -m pip install -q "yt-dlp>=2025.1.1" || pip install -q "yt-dlp>=2025.1.1" || true
+fi
+if ! command -v ffmpeg >/dev/null 2>&1; then
+    if [ -x "$HOME/.local/ffmpeg/ffmpeg" ]; then
+        export PATH="$HOME/.local/ffmpeg:$PATH"
+    else
+        echo "ffmpeg nahi mila — static build download kar raha hun..."
+        mkdir -p "$HOME/.local/ffmpeg"
+        if curl -fsSL -o /tmp/ffmpeg.tar.xz https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz; then
+            python3 - <<'PYEOF'
+import tarfile, os, shutil
+home = os.path.expanduser("~/.local/ffmpeg")
+with tarfile.open("/tmp/ffmpeg.tar.xz", "r:xz") as tf:
+    for m in tf.getmembers():
+        base = os.path.basename(m.name)
+        if base in ("ffmpeg", "ffprobe") and m.isfile():
+            src = tf.extractfile(m)
+            with open(os.path.join(home, base), "wb") as f:
+                shutil.copyfileobj(src, f)
+            os.chmod(os.path.join(home, base), 0o755)
+print("ffmpeg extracted")
+PYEOF
+            rm -f /tmp/ffmpeg.tar.xz
+            export PATH="$HOME/.local/ffmpeg:$PATH"
+        else
+            echo "WARNING: ffmpeg download fail — downloader video merge nahi kar payega"
+        fi
+    fi
+fi
+ffmpeg -version 2>/dev/null | head -1 || echo "ffmpeg available nahi"
+
 # --- Dono bots chalao, har ek apni restart loop me ---
 # (Ek bot crash ho to dusra chalta rahe — WA bot ka crash Telegram bot ko
 # nahi girayega. Dono alag loop me restart hote rahenge.)
