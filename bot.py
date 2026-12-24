@@ -163,6 +163,35 @@ CATEGORY_MAP = {6: "Muse Ai", 8: "Muse Ai", 14: "Muse Ai", 26: "Muse Ai",
                 11: "Claude Api", 13: "Gemini"}
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+
+class _MaskSecrets(logging.Filter):
+    """Console log me bot token/secret kabhi plain na aaye.
+
+    httpx (python-telegram-bot ke neeche) har request ka poora URL INFO par
+    log karta hai, jisme api.telegram.org/bot<TOKEN>/... plain nazar aata
+    tha. Ye filter har log record me token pattern aur asal BOT_TOKEN
+    value mask kar deta hai.
+    """
+    _pat = re.compile(r"bot\d{5,}:[A-Za-z0-9_-]{20,}")
+
+    def filter(self, record):
+        try:
+            msg = record.getMessage()
+            masked = self._pat.sub("bot***MASKED***", msg)
+            if BOT_TOKEN and BOT_TOKEN in masked:
+                masked = masked.replace(BOT_TOKEN, "***MASKED***")
+            if masked != msg:
+                record.msg, record.args = masked, ()
+        except Exception:
+            pass
+        return True
+
+
+for _h in logging.getLogger().handlers:
+    _h.addFilter(_MaskSecrets())
+for _noisy in ("httpx", "httpcore"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 log = logging.getLogger(__name__)
 
 # Conversation states (addproduct / addstock only; baaki flows user_data["awaiting"] se chalte hain)

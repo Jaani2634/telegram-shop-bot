@@ -23,6 +23,48 @@ IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".avif", ".svg"}
 VIDEO_EXTS = {".mp4", ".webm", ".mov", ".mkv", ".m4v", ".avi"}
 AUDIO_EXTS = {".mp3", ".m4a", ".ogg", ".wav", ".opus"}
 MAX_DIRECT_BYTES = 300 * 1024 * 1024  # direct file download cap
+# In sites par asal cheez video hai: extraction fail ho to page ki
+# og:image/thumbnail ko "image mil gayi" keh kar nahi dena, saaf error dena hai.
+VIDEO_HOSTS = ("youtube.com", "youtu.be", "youtube-nocookie.com",
+               "tiktok.com", "instagram.com", "facebook.com", "fb.watch",
+               "twitter.com", "x.com", "vimeo.com", "dailymotion.com",
+               "twitch.tv", "reddit.com")
+# YouTube player clients jo baghair login/cookies chalte hain. Datacenter IP
+# par default (web) client aksar bot-check me phans jata hai; baaki clients
+# bari bari try karte hain. Kisi ka account/cookies istemal nahi hota.
+YT_PLAYER_CLIENTS = (None, "tv_embedded", "android_vr", "ios", "mweb",
+                     "web_safari", "tv")
+BLOCKED_MSG = ("Is site ne hamare server ko rok diya hai (bot check), is liye "
+               "video abhi yahan se nahi mil sakti. Dusra link try karein, "
+               "ya yehi link Telegram bot mein bhej kar dekhein.")
+
+
+def _host_of(url):
+    return (urllib.parse.urlparse(url).hostname or "").lower()
+
+
+def _is_video_host(url):
+    h = _host_of(url)
+    return any(h == v or h.endswith("." + v) for v in VIDEO_HOSTS)
+
+
+def _is_youtube(url):
+    h = _host_of(url)
+    return any(h == v or h.endswith("." + v)
+               for v in ("youtube.com", "youtu.be", "youtube-nocookie.com"))
+
+
+def _client_opts(url, extra=None):
+    """Har attempt ke liye opts ki list (YouTube: har player client)."""
+    if not _is_youtube(url):
+        return [_ytdlp_opts(extra)]
+    out = []
+    for client in YT_PLAYER_CLIENTS:
+        e = dict(extra or {})
+        if client:
+            e["extractor_args"] = {"youtube": {"player_client": [client]}}
+        out.append(_ytdlp_opts(e))
+    return out
 
 
 class DownloadError(Exception):
@@ -145,6 +187,10 @@ def _ytdlp_opts(extra=None):
 
 def _friendly_error(e):
     msg = str(e).lower()
+    if any(k in msg for k in ("not a bot", "bot check", "confirm you", "http error 403",
+                              "403: forbidden", "too many requests", "http error 429",
+                              "precondition check failed", "po token", "sabr")):
+        return BLOCKED_MSG
     if any(k in msg for k in ("private", "login", "sign in", "cookies", "age-restricted",
                               "age restricted", "members-only", "members only")):
         return ("Ye content private hai ya login mangta hai. Sirf public links download ho sakte hain, "
@@ -161,9 +207,25 @@ def _friendly_error(e):
 def _detect_ytdlp(url):
     if yt_dlp is None:
         return None
-    with yt_dlp.YoutubeDL(_ytdlp_opts({"skip_download": True})) as ydl:
-        info = ydl.extract_info(url, download=False)
+    info, last_err = None, None
+    for opts in _client_opts(url, {"skip_download": True}):
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                cand = ydl.extract_info(url, download=False)
+        except Exception as e:  # agla player client try karo
+            last_err = e
+            continue
+        if cand and (cand.get("formats") or cand.get("url")
+                     or cand.get("_type") == "playlist"):
+            info = cand
+            break
+        if cand and cand.get("thumbnail"):
+            last_err = Exception("bot check: sirf thumbnail mila, video formats nahi")
+        else:
+            last_err = last_err or Exception("no formats")
     if not info:
+        if last_err is not None:
+            raise last_err
         return None
     if info.get("_type") == "playlist" and info.get("entries"):
         entries = [e for e in info["entries"] if e]
@@ -224,6 +286,10 @@ def _detect_ytdlp(url):
     if not options:
         return None
     kinds = {o["kind"] for o in options}
+    if kinds == {"image"} and _is_video_host(url):
+        # Sirf thumbnail mila, video formats nahi — ye extraction fail hai,
+        # thumbnail ko result bana kar nahi dena.
+        raise Exception("bot check: sirf thumbnail mila, video formats nahi")
     typ = "video" if "video" in kinds else ("image" if kinds == {"image"} else "media")
     return {"ok": True, "type": typ, "title": (info.get("title") or "Media")[:200],
             "thumbnail": thumb, "duration": int(info.get("duration") or 0),
@@ -293,14 +359,17 @@ def detect(url):
             return info
     except Exception as e:
         err = e
-    try:
-        info = _detect_html(url)
-        if info:
-            return info
-    except Exception:
-        pass
+    if not _is_video_host(url):
+        try:
+            info = _detect_html(url)
+            if info:
+                return info
+        except Exception:
+            pass
     if err is not None:
         raise DownloadError(_friendly_error(err))
+    if _is_video_host(url):
+        raise DownloadError(BLOCKED_MSG)
     raise DownloadError("Is link me koi image ya video nahi mila. Post ka direct public link bhejein.")
 
 
@@ -340,10 +409,21 @@ def download_file(url, option, outdir):
             fmt = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
         opts = _ytdlp_opts({"format": fmt, "outtmpl": os.path.join(outdir, "video.%(ext)s"),
                             "merge_output_format": "mp4"})
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            ydl.download([url])
-    except Exception as e:
+    # opts _ytdlp_opts se bana hai; YouTube par har player client bari bari.
+    base_extra = {k: v for k, v in opts.items()
+                  if k in ("format", "outtmpl", "postprocessors",
+                           "merge_output_format")}
+    last_err = None
+    for attempt_opts in _client_opts(url, base_extra):
+        try:
+            with yt_dlp.YoutubeDL(attempt_opts) as ydl:
+                ydl.download([url])
+            last_err = None
+            break
+        except Exception as e:
+            last_err = e
+    if last_err is not None:
+        e = last_err
         if direct:
             try:
                 return _download_direct(direct, outdir)

@@ -50,12 +50,16 @@ if [ ! -d "wa-bot/node_modules" ]; then
 fi
 
 # --- Media downloader deps: yt-dlp + ffmpeg (video/audio merge, MP3) ---
-# Botkeep git pull pe requirements dobara install kare ya na kare, yahan
-# check karke sirf missing ho to install karo (har restart pe nahi).
-if ! python3 -c "import yt_dlp" >/dev/null 2>&1; then
-    echo "yt-dlp install kar raha hun (media downloader)..."
-    python3 -m pip install -q "yt-dlp>=2025.1.1" || pip install -q "yt-dlp>=2025.1.1" || true
-fi
+# Botkeep git pull pe requirements dobara install kare ya na kare, is liye
+# yt-dlp har start par yahan latest ho jata hai (chand second lagte hain).
+# YouTube extraction jaldi tootti hai — har start par LATEST yt-dlp lo.
+# [default] extra me yt-dlp-ejs (JS challenge solver) bhi aata hai, jo
+# naye YouTube checks ke liye chahiye; Node upar pehle hi tayyar hai.
+echo "yt-dlp latest update kar raha hun (media downloader)..."
+python3 -m pip install -q -U "yt-dlp[default]" \
+  || pip install -q -U "yt-dlp[default]" \
+  || python3 -m pip install -q -U yt-dlp || true
+python3 -c "import yt_dlp; print('yt-dlp version:', yt_dlp.version.__version__)" || echo "WARNING: yt-dlp available nahi"
 if ! command -v ffmpeg >/dev/null 2>&1; then
     if [ -x "$HOME/.local/ffmpeg/ffmpeg" ]; then
         export PATH="$HOME/.local/ffmpeg:$PATH"
